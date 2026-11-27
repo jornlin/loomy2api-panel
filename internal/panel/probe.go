@@ -392,9 +392,22 @@ func (p *Panel) runProbe(ctx context.Context, acc *pool.Account, model, effort, 
 	chk.Points = probeUsagePoints(usageObj)
 
 	chk.Content, chk.Reasoning, chk.FinishReason = probeChoiceParts(obj)
-	if chk.UpstreamModel != "" && !sameProbeModel(chk.UpstreamModel, model) {
+	mismatch := chk.UpstreamModel != "" && !sameProbeModel(chk.UpstreamModel, model)
+	if mismatch {
 		chk.Notes = append(chk.Notes,
 			"上游静默回落：请求 "+model+"，实际执行 "+chk.UpstreamModel+"（按后者扣分）")
+		// 测活也要进质量台账：单号测活是最干净的归因样本（只影响这个账号）。
+		p.pool.ReportModelMismatch(acc, model, chk.UpstreamModel, "", pool.MismatchPolicy{
+			Cool:            true,
+			CooldownSeconds: float64(p.cfg.ModelMismatchCooldownSeconds),
+			BlockAfter:      p.cfg.ModelMismatchBlockAfter,
+			BlockSeconds:    float64(p.cfg.ModelMismatchBlockSeconds),
+			AutoPause:       p.cfg.AutoPauseLowQuality,
+			QualityMin:      p.cfg.QualityFallbackMin,
+			QualityRate:     p.cfg.QualityFallbackRate,
+		})
+	} else if chk.UpstreamModel != "" {
+		p.pool.ReportModelCheck(acc)
 	}
 	if strings.EqualFold(chk.FinishReason, "length") {
 		chk.Notes = append(chk.Notes, "输出被 max_tokens 截断（finish_reason=length）")
@@ -427,11 +440,26 @@ func (p *Panel) recordProbeUsage(acc *pool.Account, model string, chk *probeChec
 		return
 	}
 	prompt, completion, reasoning := probeUsageTokens(chk.Usage)
+	mismatch := chk.UpstreamModel != "" && !sameProbeModel(chk.UpstreamModel, model)
+	// 测活请求本身拿到了 200，但「执行了别的模型」是结果级失败：台账按 502 记，
+	// 否则请求记录里会出现一条「200 成功 + 模型回落」的自相矛盾行。
+	recStatus := status
+	if mismatch && recStatus == http.StatusOK {
+		recStatus = http.StatusBadGateway
+	}
 	p.ledger.Record(usage.Record{
-		Account: acc.Name, Model: model, Kind: "probe", Status: status,
+		Account: acc.Name, Model: model, Kind: "probe", Status: recStatus,
 		Prompt: prompt, Completion: completion, Reasoning: reasoning,
 		Points: chk.Points, LatencyMs: chk.LatencyMs, RequestID: chk.RequestID,
-		Error: clipRunes(note, 300),
+		Error:         clipRunes(note, 300),
+		ServedModel:   chk.UpstreamModel,
+		ModelMismatch: mismatch,
+		WastedPoints: func() int64 {
+			if mismatch {
+				return chk.Points
+			}
+			return 0
+		}(),
 	})
 }
 

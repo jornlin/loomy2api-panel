@@ -297,7 +297,8 @@ func TestStreamPassthrough(t *testing.T) {
 
 // TestStreamMissingDoneGetsSyntheticDone 上游漏发 [DONE] 时要兜底补一个。
 func TestStreamMissingDoneGetsSyntheticDone(t *testing.T) {
-	chunk := `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"x"},"finish_reason":"stop"}]}`
+	// 回包 model 必须与请求一致：strict_model_match 默认开启，不一致会按回落丢弃。
+	chunk := `{"id":"c1","model":"imodel/deepseek-v4-flash-0731","choices":[{"index":0,"delta":{"content":"x"},"finish_reason":"stop"}]}`
 	fs := newFakeUpstream(t, sseHandler(chunk))
 	h, _, _ := newTestHandler(t, fs.srv.URL, nil)
 

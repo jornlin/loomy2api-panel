@@ -237,10 +237,12 @@ func ToAnthropic(obj map[string]any, model string) map[string]any {
 
 	usage, _ := obj["usage"].(map[string]any)
 	out := map[string]any{
-		"id":            orDefault(str(obj["id"]), "msg_"+account.RandomHex(12)),
-		"type":          "message",
-		"role":          "assistant",
-		"model":         orDefault(model, str(obj["model"])),
+		"id":   orDefault(str(obj["id"]), "msg_"+account.RandomHex(12)),
+		"type": "message",
+		"role": "assistant",
+		// 回包 model 优先：上游实际执行的模型比请求名更真实（strict_model_match
+		// 关闭时也要让客户端看到被替换后的模型，而不是被请求名掩盖）。
+		"model":         orDefault(str(obj["model"]), model),
 		"content":       content,
 		"stop_reason":   StopReason(str(choice["finish_reason"])),
 		"stop_sequence": nil,

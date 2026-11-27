@@ -785,8 +785,10 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
             <option value="paused">已暂停选号</option>
             <option value="disabled">已禁用</option>
             <option value="due">有到期积分</option>
+            <option value="fallback">有模型回落</option>
           </select>
           <button class="xs" id="btnRemarks">备注</button>
+          <button class="xs" id="btnResetQuality" title="清零全部账号的「模型回落」计数；模型冷却保留，到期自然解除">清零回落统计</button>
           <button class="xs" id="btnCheckinAll">全部签到</button>
           <button class="xs" id="btnOnboardingAll" title="领新手任务：8 项合计 10000 积分，服务端不校验前置行为，零 token 消耗">领新手任务</button>
           <button class="xs" id="btnRefreshAll">全部刷新额度</button>
@@ -797,6 +799,7 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
             <th class="mark" aria-hidden="true"></th>
             <th data-sort="name">账号</th><th data-sort="status">状态</th><th data-sort="credit">积分</th>
             <th data-sort="ok">成功 / 失败</th><th data-sort="inflight">在途</th>
+            <th class="num" data-sort="fallback" title="回包 model ≠ 请求 model 的次数 / 已核对次数。上游静默把请求模型换成别的模型时在这里留证据；回落率高的账号质量低">模型回落</th>
             <th class="num" data-sort="usage">用量</th><th class="num" data-sort="due" title="每日赠送积分的最近到期日与剩余天数">到期</th>
             <th class="num" data-sort="last">最近成功</th><th class="c-acts"></th>
           </tr></thead>
@@ -1196,6 +1199,21 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
               <label class="fld"><span class="lb">短 RPC 超时（秒）</span><input name="timeout_seconds" type="number" min="1"><span class="hint">[重启] 聊天流不受限</span></label>
               <label class="fld"><span class="lb">换号重试次数</span><input name="max_retries" type="number" min="0"></label>
               <label class="fld"><span class="lb">台账保留条数</span><input name="usage_max_entries" type="number" min="100"></label>
+            </div>
+            <div class="grid3">
+              <label class="fld"><span class="lb">模型回落冷却（秒）</span><input name="model_mismatch_cooldown_seconds" type="number" min="0"><span class="hint">只锁「该号 × 该模型」，不罚整号</span></label>
+              <label class="fld"><span class="lb">模型回落额外重试</span><input name="model_mismatch_retries" type="number" min="0"><span class="hint">叠加在「换号重试次数」上；0 = 不额外加</span></label>
+              <label class="fld"><span class="lb">低质量判定：最少回落 / 回落率</span>
+                <div class="inline"><input name="quality_fallback_min" type="number" min="1"><input name="quality_fallback_rate" type="number" min="0" max="1" step="0.05"></div>
+                <span class="hint">用于面板标红与自动暂停</span></label>
+            </div>
+            <div class="grid2">
+              <label class="fld"><span class="lb">累计回落几次改长封禁</span><input name="model_mismatch_block_after" type="number" min="0"><span class="hint">只封「该号 × 该模型」；0 = 关闭，默认 3 次</span></label>
+              <label class="fld"><span class="lb">长封禁时长（秒）</span><input name="model_mismatch_block_seconds" type="number" min="0"><span class="hint">默认 86400（24 小时）</span></label>
+            </div>
+            <div class="grid2">
+              <div class="switch"><span class="lb">严格模型一致性：回包 model 与请求不一致就丢弃并换号</span><input type="checkbox" name="strict_model_match"></div>
+              <div class="switch"><span class="lb">回落率达标后自动暂停选号（保留签到 / 刷额度）</span><input type="checkbox" name="auto_pause_low_quality"></div>
             </div>
             <div class="grid2">
               <label class="fld"><span class="lb">上游模型网关</span><input name="upstream" placeholder="https://loomyad.xunfei.cn/api/v1"><span class="hint">[重启]</span></label>

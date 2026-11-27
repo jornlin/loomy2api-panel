@@ -114,6 +114,8 @@ func (p *Panel) routes() {
 
 	p.mux.HandleFunc("POST /panel/api/balance_all", p.withAuth(p.refreshAll))
 	p.mux.HandleFunc("POST /panel/api/checkin_all", p.withAuth(p.checkinAll))
+	// 清零全部账号的「模型回落」统计（上游全局故障后恢复面板基线）。
+	p.mux.HandleFunc("POST /panel/api/quality/reset", p.withAuth(p.resetQuality))
 	p.mux.HandleFunc("POST /panel/api/accounts/{name}/onboarding", p.withAuth(p.onboardingAccount))
 	p.mux.HandleFunc("POST /panel/api/onboarding_all", p.withAuth(p.onboardingAll))
 	// 邀请码：查看（本地）/ 扫描激活状态（打上游，只读）/ 绑定（不可逆，默认预演）/ 兑换码
@@ -569,6 +571,15 @@ func (p *Panel) doCheckinCtx(ctx context.Context, acc *pool.Account) (*upstream.
 // ---------------------------------------------------------------- 新手任务
 
 // onboardingAccount POST /panel/api/accounts/{name}/onboarding：领该号的新手任务。
+// resetQuality 清零全部账号的模型回落统计（模型冷却保留，到期自然解除）。
+func (p *Panel) resetQuality(w http.ResponseWriter, r *http.Request) {
+	n := p.pool.ResetModelQualityAll()
+	p.Logf("已清零 %d 个账号的模型回落统计", n)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "accounts": n, "overview": p.pool.Overview(),
+	})
+}
+
 func (p *Panel) onboardingAccount(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	acc := p.pool.Get(name)
@@ -898,6 +909,11 @@ func poolOptions(cfg *config.Config) pool.Options {
 		DailyTailPoints:     int64(cfg.DailyTailPoints),
 		PreferDaily:         cfg.PreferDaily,
 		DeadModelTTL:        time.Duration(cfg.DeadModelTTLDays) * 24 * time.Hour,
+
+		ModelMismatchRetries: cfg.ModelMismatchRetries,
+		AutoPauseLowQuality:  cfg.AutoPauseLowQuality,
+		QualityFallbackMin:   cfg.QualityFallbackMin,
+		QualityFallbackRate:  cfg.QualityFallbackRate,
 	}
 }
 

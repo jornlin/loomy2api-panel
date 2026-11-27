@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/misakano7545/loomy2api-panel/internal/account"
+	"github.com/misakano7545/loomy2api-panel/internal/safefile"
 	"github.com/misakano7545/loomy2api-panel/internal/upstream"
 )
 
@@ -127,6 +128,17 @@ type runtime struct {
 	// suspectHits 连续「上游 401」次数（一次成功调用即清零）：累计到阈值直接判死，
 	// 避免复核一直拿不到结论时反复出池-回池。
 	suspectHits int
+
+	// 模型一致性质量计数（持久化，见 persisted / AccountFromMap）：
+	//   modelChecks     回包带 model 且能核对的成功响应数
+	//   modelMismatches 其中「回包 model ≠ 请求 model」的次数
+	// 回落率 = modelMismatches / modelChecks，面板据此标出低质量账号。
+	// 计数放在 runtime 里是为了和 Public()/落盘读取共用一把锁，避免并发写丢计数。
+	modelChecks       int64
+	modelMismatches   int64
+	mismatchLast      float64
+	mismatchServed    map[string]int64
+	mismatchRequested map[string]int64
 }
 
 type modelCooldown struct {
@@ -160,6 +172,21 @@ func (r *runtime) absorb(src *runtime) {
 	r.permBurned = src.permBurned
 	r.suspectUntil = src.suspectUntil
 	r.suspectHits = src.suspectHits
+	r.modelChecks = src.modelChecks
+	r.modelMismatches = src.modelMismatches
+	r.mismatchLast = src.mismatchLast
+	if len(src.mismatchServed) > 0 {
+		r.mismatchServed = make(map[string]int64, len(src.mismatchServed))
+		for k, v := range src.mismatchServed {
+			r.mismatchServed[k] = v
+		}
+	}
+	if len(src.mismatchRequested) > 0 {
+		r.mismatchRequested = make(map[string]int64, len(src.mismatchRequested))
+		for k, v := range src.mismatchRequested {
+			r.mismatchRequested[k] = v
+		}
+	}
 }
 
 // HasSession 手里是否有凭证 —— 本地上唯一的「能不能用」判据。
@@ -316,6 +343,7 @@ func (a *Account) HealthyForModel(model string) bool {
 
 // ModelCooled 该模型是否仍在冷却中。
 func (a *Account) ModelCooled(model string) bool {
+	model = modelCoolKey(model)
 	if model == "" {
 		return false
 	}
@@ -412,8 +440,163 @@ func (a *Account) CoolHard(until float64, reason string) {
 	a.CoolUntil(until, CoolHard, reason)
 }
 
+// ModelCooldownsSnapshot 导出仍在生效的模型级冷却（用于池状态落盘）。
+//
+// 模型回落冷却如果只存内存，每次重启（包括一次部署）都会把「已知这个号对这个
+// 模型会回落」忘掉，下一次请求又被送进去撞一次。实测 loomy-0140 在多次重启后
+// 反复被选中，所以冷却必须跟着状态快照一起持久化。
+func (a *Account) ModelCooldownsSnapshot() map[string]modelCooldown {
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	n := nowF()
+	out := map[string]modelCooldown{}
+	for k, v := range a.rt.modelCool {
+		if v.Until > n {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// RestoreModelCooldowns 恢复未到期的模型级冷却（只增不减，重启不会缩短冷却）。
+func (a *Account) RestoreModelCooldowns(src map[string]modelCooldown) {
+	if len(src) == 0 {
+		return
+	}
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	if a.rt.modelCool == nil {
+		a.rt.modelCool = map[string]modelCooldown{}
+	}
+	n := nowF()
+	for k, v := range src {
+		k = modelCoolKey(k)
+		if k == "" || v.Until <= n {
+			continue
+		}
+		if cur, ok := a.rt.modelCool[k]; !ok || v.Until > cur.Until {
+			a.rt.modelCool[k] = v
+		}
+	}
+}
+
+// NoteModelCheck 记一次「回包带了 model、已做核对」的成功响应。
+func (a *Account) NoteModelCheck() {
+	a.rt.mu.Lock()
+	a.rt.modelChecks++
+	a.rt.mu.Unlock()
+}
+
+// NoteModelMismatch 记一次模型回落：请求 requested，上游实际执行 served。
+//
+// 这是**账号级质量指标**，不碰 Failures / 熔断：回落不是 HTTP 失败，账号还能用，
+// 只是这个模型在该号上可能被上游换掉。冷却由 Pool.ReportModelMismatch 负责。
+func (a *Account) NoteModelMismatch(requested, served string) {
+	a.rt.mu.Lock()
+	a.rt.modelChecks++
+	a.rt.modelMismatches++
+	a.rt.mismatchLast = nowF()
+	if served != "" {
+		if a.rt.mismatchServed == nil {
+			a.rt.mismatchServed = map[string]int64{}
+		}
+		a.rt.mismatchServed[served]++
+	}
+	if key := modelCoolKey(requested); key != "" {
+		if a.rt.mismatchRequested == nil {
+			a.rt.mismatchRequested = map[string]int64{}
+		}
+		a.rt.mismatchRequested[key]++
+	}
+	a.rt.mu.Unlock()
+}
+
+// ModelMismatchCountFor 该账号对指定请求模型的累计回落次数。
+func (a *Account) ModelMismatchCountFor(model string) int64 {
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	return a.rt.mismatchRequested[modelCoolKey(model)]
+}
+
+// ResetModelQuality 清零模型一致性计数（不动模型冷却）。
+//
+// 上游全局故障会抬高一整批账号的计数；没有清零入口的话，面板上的「低质量」
+// 标记会一直挂着，无法区分「历史事故」和「当前质量」。
+func (a *Account) ResetModelQuality() {
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	a.rt.modelChecks = 0
+	a.rt.modelMismatches = 0
+	a.rt.mismatchLast = 0
+	a.rt.mismatchServed = nil
+	a.rt.mismatchRequested = nil
+}
+
+// ModelQuality 返回模型一致性质量快照（副本）。
+func (a *Account) ModelQuality() (checks, mismatches int64, last float64, served, requested map[string]int64) {
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	checks, mismatches, last = a.rt.modelChecks, a.rt.modelMismatches, a.rt.mismatchLast
+	served = map[string]int64{}
+	requested = map[string]int64{}
+	for k, v := range a.rt.mismatchServed {
+		served[k] = v
+	}
+	for k, v := range a.rt.mismatchRequested {
+		requested[k] = v
+	}
+	return
+}
+
+// RestoreModelQuality 从池状态快照恢复质量计数（与账号文件取较大值）。
+//
+// 账号文件只在回落时写，成功核对只进内存/池状态；重启时两边都可能比对方新，
+// 所以逐项取 max，避免把已经累计的样本冲小、把回落率算高。
+func (a *Account) RestoreModelQuality(checks, mismatches int64, last float64, served, requested map[string]int64) {
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	if checks > a.rt.modelChecks {
+		a.rt.modelChecks = checks
+	}
+	if mismatches > a.rt.modelMismatches {
+		a.rt.modelMismatches = mismatches
+	}
+	if last > a.rt.mismatchLast {
+		a.rt.mismatchLast = last
+	}
+	if a.rt.mismatchServed == nil {
+		a.rt.mismatchServed = map[string]int64{}
+	}
+	for k, v := range served {
+		if v > a.rt.mismatchServed[k] {
+			a.rt.mismatchServed[k] = v
+		}
+	}
+	if a.rt.mismatchRequested == nil {
+		a.rt.mismatchRequested = map[string]int64{}
+	}
+	for k, v := range requested {
+		if v > a.rt.mismatchRequested[k] {
+			a.rt.mismatchRequested[k] = v
+		}
+	}
+}
+
+// ModelQualityLow 是否已达到「低质量」判定：样本足够且回落率达到阈值。
+func (a *Account) ModelQualityLow(min int, rate float64) bool {
+	checks, mismatches, _, _, _ := a.ModelQuality()
+	if min <= 0 {
+		min = 1
+	}
+	if checks < int64(min) || mismatches == 0 {
+		return false
+	}
+	return float64(mismatches)/float64(checks) >= rate
+}
+
 // CoolModel 记录一次模型级限流（换模型即可继续用）。
 func (a *Account) CoolModel(model string, seconds float64, reason string) {
+	model = modelCoolKey(model)
 	if model == "" {
 		return
 	}
@@ -423,8 +606,12 @@ func (a *Account) CoolModel(model string, seconds float64, reason string) {
 		a.rt.modelCool = map[string]modelCooldown{}
 	}
 	item := a.rt.modelCool[model]
-	item.Until = nowF() + seconds
-	item.Reason = reason
+	until := nowF() + seconds
+	// 只延不缩：24h 长封禁不应被之后一次 600s 的短期回落/限流改短。
+	if until > item.Until {
+		item.Until = until
+		item.Reason = reason
+	}
 	item.Hits++
 	a.rt.modelCool[model] = item
 }
@@ -663,6 +850,17 @@ func (a *Account) Public() map[string]any {
 	breakerFails := a.rt.breakerFails
 	suspectLeft := a.rt.suspectUntil - n
 	suspectHits := a.rt.suspectHits
+	modelChecks := a.rt.modelChecks
+	modelMismatches := a.rt.modelMismatches
+	mismatchLast := a.rt.mismatchLast
+	mismatchServed := map[string]int64{}
+	for k, v := range a.rt.mismatchServed {
+		mismatchServed[k] = v
+	}
+	mismatchRequested := map[string]int64{}
+	for k, v := range a.rt.mismatchRequested {
+		mismatchRequested[k] = v
+	}
 	permBurned := int64(0)
 	if a.rt.dayKey == todayKey() {
 		permBurned = a.rt.permBurned
@@ -723,16 +921,23 @@ func (a *Account) Public() map[string]any {
 		"daily_usable":           a.DailyUsableToday(),
 		"perm_burned_today":      permBurned,
 		"failures":               a.Failures,
-		"in_cooldown":            coolLeft > 0 || breakerLeft > 0,
-		"cooldown_seconds_left":  maxF(round1(coolLeft), 0),
-		"cooldown_kind":          kind,
-		"soft_streak":            softStreak,
-		"in_breaker":             breakerLeft > 0,
-		"breaker_seconds_left":   maxF(round1(breakerLeft), 0),
-		"breaker_fails":          breakerFails,
-		"model_cooldowns":        modelCool,
-		"inflight":               inflight,
-		"last_error":             lastErr,
+		// 模型一致性质量：checks = 已核对次数；mismatches = 回包 model ≠ 请求 model。
+		"model_checks":             modelChecks,
+		"model_mismatches":         modelMismatches,
+		"model_mismatch_rate":      mismatchRate(modelMismatches, modelChecks),
+		"model_mismatch_last":      mismatchLast,
+		"model_mismatch_served":    mismatchServed,
+		"model_mismatch_requested": mismatchRequested,
+		"in_cooldown":              coolLeft > 0 || breakerLeft > 0,
+		"cooldown_seconds_left":    maxF(round1(coolLeft), 0),
+		"cooldown_kind":            kind,
+		"soft_streak":              softStreak,
+		"in_breaker":               breakerLeft > 0,
+		"breaker_seconds_left":     maxF(round1(breakerLeft), 0),
+		"breaker_fails":            breakerFails,
+		"model_cooldowns":          modelCool,
+		"inflight":                 inflight,
+		"last_error":               lastErr,
 		"identity": map[string]any{
 			"devid":            a.Identity.DevID,
 			"ua":               a.Identity.UA,
@@ -883,6 +1088,16 @@ func AccountFromMap(raw map[string]any, index int) *Account {
 		Requests:         int64Of(raw["requests"]),
 		PointsUsed:       int64Of(raw["pointsUsed"], raw["points_used"]),
 		Failures:         int64Of(raw["failures"]),
+	}
+	// 模型一致性质量计数（兼容 camelCase / snake_case 两种写法）。
+	acc.rt.modelChecks = int64Of(raw["modelChecks"], raw["model_checks"])
+	acc.rt.modelMismatches = int64Of(raw["modelMismatches"], raw["model_mismatches"])
+	acc.rt.mismatchLast = numOf(raw["modelMismatchLast"])
+	if m, ok := raw["modelMismatchServed"].(map[string]any); ok {
+		acc.rt.mismatchServed = int64MapFrom(m)
+	}
+	if m, ok := raw["modelMismatchRequested"].(map[string]any); ok {
+		acc.rt.mismatchRequested = int64MapFrom(m)
 	}
 	acc.Enabled = true
 	if v, ok := raw["enabled"]; ok {
@@ -1041,6 +1256,21 @@ func (a *Account) persisted() map[string]any {
 	if a.QuotaAt != 0 {
 		out["quota_updated_at"] = a.QuotaAt
 	}
+	// 模型一致性计数必须落盘：面板的「模型回落」列是账号质量判据，
+	// 重启归零会让一个长期回落的号重新看起来「干净」。
+	if a.rt.modelChecks > 0 {
+		out["modelChecks"] = a.rt.modelChecks
+	}
+	if a.rt.modelMismatches > 0 {
+		out["modelMismatches"] = a.rt.modelMismatches
+		out["modelMismatchLast"] = a.rt.mismatchLast
+		if len(a.rt.mismatchServed) > 0 {
+			out["modelMismatchServed"] = a.rt.mismatchServed
+		}
+		if len(a.rt.mismatchRequested) > 0 {
+			out["modelMismatchRequested"] = a.rt.mismatchRequested
+		}
+	}
 	a.rt.mu.Unlock()
 	return out
 }
@@ -1098,11 +1328,10 @@ func SaveAccount(dir string, a *Account) error {
 		name = "account"
 	}
 	target := filepath.Join(dir, name+".json")
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, buf, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, target)
+	// 用 safefile.Write：临时文件名唯一 + fsync 后 rename。固定 `target+".tmp"`
+	// 在「额度刷新 / 回落记账 / 面板备注」并发写同一个号时会互相覆盖临时文件，
+	// 极端情况下 rename 到一半的残缺内容。
+	return safefile.Write(target, buf, 0o600)
 }
 
 // RemoveAccountFile 删除账号凭证文件。

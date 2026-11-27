@@ -425,11 +425,116 @@ loomy2api（Python）有「平台任务」聚合与绑定邀请码，本仓此�
 - 静默回落：loomy-0140 请求 qwen3.8-flash / DeepSeek-V4.1-Flash，响应 `model` 都是
   `spark-x2.6-low` → verdict **fail**（请求的模型根本没执行）。
 
+## 12. 模型一致性守卫：上游偷换模型就丢弃、换号、记账
+
+### 问题
+
+Loomy 对**部分账号 × 部分模型**会返回 HTTP 200，但回包里的 `model` 被静默换成
+另一个模型。面板日志实测（2026-11-23～24）：
+
+```
+[model] ⚠️ 上游回落：请求 qwen3.8-flash，实际执行 spark-x2.6-low（7 次）
+```
+
+请求不报错、积分按被替换的模型扣，客户端却拿到 `spark` 级别的答案；只看状态码
+和 usage 永远发现不了。旧的 `chatOnce` 只打一行日志，仍然把这个 200 原样交付；
+流式路径、`/v1/responses`、`/v1/messages` 连日志都没有。
+
+### 改法
+
+1. **统一核对**：`internal/server/modelcheck.go`
+   - 归一化 model id：去 `imodel/` 前缀、大小写、思考档位后缀（`-low/-high/-xhigh`）、
+     除 `.` 外的分隔符（保留点号，避免把 `v4.1` 与 `v41` 当成同一个模型）；
+     内置 1017 两种官方写法的别名（`deepseek-v4.1-flash-1017` ↔
+     `deepseek-v4-flash-1017`），并支持 `model_aliases` 追加（该键需重启生效）。
+   - `sameServedModel` 只把**真正不同的模型**判为回落；上游没给 `model` 或请求
+     `auto` 时不制造无法解决的 502。
+
+2. **交付前拦截**（所有请求路径）
+   - 非流式短请求：读完 JSON 先核对 `model`，不一致 → 丢弃、换号重试。
+   - 长任务聚合（`collectStream`）：同样先预读开头几帧，不一致立即断开换号——
+     不等整条流生成完再核对，避免为一次注定丢弃的回答白等到几分钟；同时把
+     200 响应头推迟到核对通过之后，全部失败时能如实返回 502，而不是「200 + 错误体」。
+   - OpenAI / Responses / Anthropic 流式：**先预读最多 3 帧**拿到 `model`，再写
+     200 响应头；不一致就关掉上游、换号。预读的帧会原样先转发，不吞帧。
+   - `/v1/embeddings` 与 `/v1/images/generations`：响应里带 `model` 就核对
+     （生图响应通常不带，只能按未知放行）。
+   - 全部账号都回落时返回 **502 `model_mismatch`**，而不是把错答案当成功交付。
+   - 非严格模式（`strict_model_match=false`）仍放行，但加
+     `X-Loomy-Served-Model` / `X-Loomy-Model-Mismatch: 1` 头并记账。
+
+3. **只锁模型、不罚整号**：一次回落让该账号在该模型上冷却
+   `model_mismatch_cooldown_seconds`（默认 600 秒），换模型立即可用；账号整体
+   成功率和熔断不受影响。冷却随池状态快照持久化，重启 / 部署后不会忘记。
+
+4. **全局回落保护**：同一模型 10 分钟内被 ≥3 个不同账号回落，判定为上游整体行为
+   （模型下线 / 池内无权限），计数照记但不再逐个锁账号，直接 502 让调用方决策——
+   避免一次模型下线把 200+ 个账号全部冷掉。
+
+5. **质量台账**（`pool.Account`，随池状态快照每 5s 落盘，账号 JSON 保存时也带上）
+   - `model_checks`：已核对的成功响应数
+   - `model_mismatches`：其中被替换的次数
+   - `model_mismatch_rate`：回落率
+   - `model_mismatch_served / requested`：按实际模型、请求模型的分布
+   - 面板账号池新增「模型回落」列（次数 / 样本 · 百分比，悬浮看实际执行模型），
+     可按「有模型回落」筛选；请求记录里显示 `请求模型 → 实际模型` 黄标。
+   - 可选 `auto_pause_low_quality`：回落次数 ≥ `quality_fallback_min` 且回落率 ≥
+     `quality_fallback_rate` 时自动暂停选号（保留签到/刷额度）。**默认关闭**，
+     先看统计确认是账号问题再开。
+
+6. **测活联动**：单号测活遇到回落本来判 fail，现在同时写入质量台账并冷却该
+   「号 × 模型」，测活结果是最干净的归因样本。
+
+7. **稳健性**
+   - 兜底选号（全池冷却时顶班）也跳过「该号 × 该模型」的回落冷却，宁可 503
+     也不把已知会回落的号再送一次。
+   - 账号文件落盘改用 `safefile.Write`（唯一临时文件 + fsync + rename）：
+     回落记账、额度刷新、面板备注并发写同一个号时不再共用固定 `.tmp`。
+   - 长任务聚合的保活协程在写最终 body 前先停掉，避免与 JSON 写入并发交错。
+   - 模型冷却/质量计数按「去 imodel/ 前缀 + 小写」归一化，换写法不能绕过冷却；
+     冷却只延不缩，24h 长封禁不会被后续 600s 短冷却改短。
+
+8. **反复回落自动长封禁**：同一「账号 × 模型」累计回落 ≥
+   `model_mismatch_block_after`（默认 3 次）后，该模型冷却改为
+   `model_mismatch_block_seconds`（默认 24h）。只封该模型、换模型仍可用；
+   全局回落时 `Cool=false`，不会误封一整批账号。冷却随状态快照持久化。
+
+9. **质量统计清零**：面板账号池新增「清零回落统计」按钮（`POST /panel/api/quality/reset`），
+   用于上游全局故障后恢复基线。只清计数，模型冷却保留、按到期时间自然解除；
+   清零会写回账号文件，避免重启时被旧计数恢复。
+
+10. **白烧积分**：非流式回落响应带 `usage` 时，把被丢弃响应已扣的积分记进
+    `usage.Record.WastedPoints`；请求记录里显示 `⚠ N`，`/metrics` 新增
+    `loomy2api_wasted_points_24h`。流式早断通常还没产生 usage，记 0。
+
+### 新增配置
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `strict_model_match` | `true` | 回包 model 不一致就丢弃并换号 |
+| `model_mismatch_cooldown_seconds` | `600` | 该账号在该模型上的冷却；0 = 不冷却 |
+| `model_mismatch_retries` | `0` | 额外换号次数，叠加在 `max_retries` 上 |
+| `model_mismatch_block_after` | `3` | 同号同模型累计回落几次后改长封禁；0 = 关闭 |
+| `model_mismatch_block_seconds` | `86400` | 长封禁时长（秒） |
+| `model_aliases` | `[]` | 追加别名，形如 `["官方id=上游简写id"]` |
+| `auto_pause_low_quality` | `false` | 低质量账号自动暂停选号 |
+| `quality_fallback_min` | `5` | 判定低质量的最少回落次数 |
+| `quality_fallback_rate` | `0.3` | 判定低质量的最低回落率 |
+
+`/metrics` 新增 `loomy2api_model_checks_total`、`loomy2api_model_mismatch_total`、`loomy2api_model_mismatch_24h`、`loomy2api_wasted_points_24h`。
+
+### 取舍
+
+- 严格模式会增加一次「打开流 → 读到第一帧」的等待（通常几十毫秒），换来的是
+  不交付错模型答案；回落到全部账号时宁可 502，也不静默降级。
+- 回落计数以账号为单位，能区分「这个号总被换模型」和「这个模型全池都不行」；
+  后者由全局保护单独处理，不会污染账号质量判断。
+
 ---
 
 ## 验证
 
-- `go build ./...` / `go vet ./...` / `go test ./...`：**289 个用例全过**
+- `go build ./...` / `go vet ./...` / `go test ./...`：**306 个用例全过**
 - 浏览器实测（Playwright，136 个真实账号）：
   - 9 张表分页正确（20 行/页、共 136 条 第 1/7 页…），换页 / 改每页条数 /
     首末页禁用 / 横向滚动后仍可见 / 5 秒轮询后仍停在同一页

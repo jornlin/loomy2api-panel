@@ -39,6 +39,12 @@ type Options struct {
 	DailyTailPoints int64
 	// DeadModelTTL 404 模型失效记录的存活时长（0 = 用 DefaultDeadModelTTL）。
 	DeadModelTTL time.Duration
+	// ModelMismatchRetries 因模型回落额外重试的次数（0 = 走 max_retries）。
+	ModelMismatchRetries int
+	// AutoPauseLowQuality 回落率达标的账号自动暂停选号。
+	AutoPauseLowQuality bool
+	QualityFallbackMin  int
+	QualityFallbackRate float64
 }
 
 // DefaultOptions 返回一份默认参数。
@@ -60,6 +66,9 @@ func DefaultOptions() Options {
 		SessionProbeSeconds: 120,
 		SessionDropHits:     3,
 		DailyTailPoints:     100,
+
+		QualityFallbackMin:  5,
+		QualityFallbackRate: 0.3,
 	}
 }
 
@@ -148,6 +157,15 @@ func (p *Pool) SetOptions(o Options) {
 	}
 	if o.BalanceFloor < 0 {
 		o.BalanceFloor = cur.BalanceFloor
+	}
+	if o.ModelMismatchRetries < 0 {
+		o.ModelMismatchRetries = cur.ModelMismatchRetries
+	}
+	if o.QualityFallbackMin <= 0 {
+		o.QualityFallbackMin = cur.QualityFallbackMin
+	}
+	if o.QualityFallbackRate <= 0 || o.QualityFallbackRate > 1 {
+		o.QualityFallbackRate = cur.QualityFallbackRate
 	}
 	p.opts.Store(o)
 	p.mu.Lock()
@@ -338,6 +356,11 @@ func (p *Pool) Acquire(exclude []string, model string, sessionKey string) (*Acco
 			if skip[a.Name] || !a.Enabled || a.Paused || !a.HasSession() {
 				continue
 			}
+			// 模型回落冷却与「账号整体冷却」不同：它说明这个号对这个模型就是坏的，
+			// 兜底再试一次只会再交付一次错模型。宁可 503，也不绕开这层保护。
+			if a.ModelCooled(model) {
+				continue
+			}
 			if p.floorBlocked(a, model) {
 				continue
 			}
@@ -475,6 +498,83 @@ func (p *Pool) ReportSuccess(a *Account, sessionKey, model string, points int64)
 	p.dirty.Store(true)
 }
 
+// ReportModelCheck 成功响应里带了 model、且与请求一致：只累计核对样本。
+func (p *Pool) ReportModelCheck(a *Account) {
+	if a == nil {
+		return
+	}
+	a.NoteModelCheck()
+	p.dirty.Store(true)
+}
+
+// MismatchPolicy 一次模型回落的处置策略（由调用方从配置映射，池不认识 config）。
+type MismatchPolicy struct {
+	Cool            bool
+	CooldownSeconds float64
+	// BlockAfter 同一「账号 × 模型」累计回落达到多少次后改成长时间封禁；
+	// 0 = 关闭。BlockSeconds 是封禁时长（默认 24h）。
+	BlockAfter   int
+	BlockSeconds float64
+	// AutoPause 回落率达到阈值后自动暂停选号（账号级）。
+	AutoPause   bool
+	QualityMin  int
+	QualityRate float64
+}
+
+// ReportModelMismatch 上游把请求模型静默换成了另一个模型。
+//
+// 处置原则：**不罚账号整体**（号还能用），只锁「这个号 × 这个模型」，让后续请求
+// 换号；同时累计质量计数供面板识别低质量账号。返回是否触发了自动暂停选号。
+// Cool=false 用于「同一模型已被多个账号回落」的全局情形：计数照记，但不锁号。
+func (p *Pool) ReportModelMismatch(a *Account, requested, served, sessionKey string, pol MismatchPolicy) bool {
+	if a == nil {
+		return false
+	}
+	a.NoteModelMismatch(requested, served)
+	if pol.Cool && requested != "" {
+		secs := pol.CooldownSeconds
+		reason := "模型回落：" + served
+		// 同一账号对同一模型反复回落：短期冷却已经挡不住，改成 24h 级封禁。
+		// 只封该模型，换模型仍可用；全局回落时 Cool=false，不会误封一整批账号。
+		if n := a.ModelMismatchCountFor(requested); pol.BlockAfter > 0 &&
+			n >= int64(pol.BlockAfter) && pol.BlockSeconds > secs {
+			secs = pol.BlockSeconds
+			reason = fmt.Sprintf("模型回落累计 %d 次，暂停该模型", n)
+		}
+		if secs > 0 {
+			a.CoolModel(requested, secs, reason)
+		}
+	}
+	if sessionKey != "" {
+		p.Sticky().Unbind(sessionKey, a.Name)
+	}
+	// 不在这里逐次写账号文件：质量计数已进入池状态快照（5s 一次、dirty 才写），
+	// 高流量或全局回落时逐次落盘只会放大磁盘 I/O。账号文件下次保存时也会带上。
+	p.dirty.Store(true)
+	if pol.AutoPause && !a.Paused &&
+		a.ModelQualityLow(pol.QualityMin, pol.QualityRate) {
+		a.Paused = true
+		p.persistAccount(a)
+		return true
+	}
+	return false
+}
+
+// ResetModelQualityAll 清零全部账号的模型一致性计数，返回处理的账号数。
+//
+// 同时写回账号文件：ApplyState 恢复计数时取「账号文件 / 状态快照」的较大值，
+// 只改内存会被下一次重启从旧文件里恢复回来。
+func (p *Pool) ResetModelQualityAll() int {
+	all := p.All()
+	for _, a := range all {
+		a.ResetModelQuality()
+		p.persistAccount(a)
+	}
+	p.dirty.Store(true)
+	p.Flush() // 手动操作立即落盘，避免重置后紧接着重启又从旧快照恢复
+	return len(all)
+}
+
 // ReportFailure 失败一次：按错误分类决定账号处置。
 func (p *Pool) ReportFailure(a *Account, status int, body, sessionKey, model string) {
 	if a == nil {
@@ -581,6 +681,7 @@ func (p *Pool) Overview() map[string]any {
 	var dailyLeft, permBurned, dailyConsumed int64
 	var dailyUsable int
 	var requests, points, failures int64
+	var modelChecks, modelMismatches int64
 	for _, a := range all {
 		if !a.Enabled {
 			disabled++
@@ -595,6 +696,9 @@ func (p *Pool) Overview() map[string]any {
 		requests += a.Requests
 		points += a.PointsUsed
 		failures += a.Failures
+		checks, mism, _, _, _ := a.ModelQuality()
+		modelChecks += checks
+		modelMismatches += mism
 		if v := a.AvailablePoints(); v != nil {
 			totalAvailable += *v
 			availableKnown = true
@@ -621,6 +725,9 @@ func (p *Pool) Overview() map[string]any {
 		"requests":    requests,
 		"points_used": points,
 		"failures":    failures,
+		// 模型一致性：checks = 已核对的成功响应；mismatches = 上游静默换模型。
+		"model_checks":     modelChecks,
+		"model_mismatches": modelMismatches,
 		// 今日赠送额度：usable = 还有余额的号数，left = 池内还剩多少（自然日清零）
 		"daily_usable_accounts": dailyUsable,
 		"daily_left":            dailyLeft,
@@ -642,7 +749,7 @@ func (p *Pool) Overview() map[string]any {
 func (p *Pool) stateSnapshot() map[string]any {
 	accounts := map[string]any{}
 	for _, a := range p.All() {
-		accounts[a.Name] = map[string]any{
+		m := map[string]any{
 			"requests":     a.Requests,
 			"pointsUsed":   a.PointsUsed,
 			"failures":     a.Failures,
@@ -661,6 +768,24 @@ func (p *Pool) stateSnapshot() map[string]any {
 			"dailyConsumed": a.rt.dailyConsumed,
 			"permBurned":    a.rt.permBurned,
 		}
+		// 模型一致性计数：成功核对不写账号文件，只靠这一次状态快照落盘；
+		// 不存的话重启后回落率的分母会缩水（回落次数还在，率被算高）。
+		checks, mism, last, served, requested := a.ModelQuality()
+		if checks > 0 {
+			m["modelChecks"] = checks
+		}
+		if mism > 0 {
+			m["modelMismatches"] = mism
+			m["modelMismatchLast"] = last
+			m["modelMismatchServed"] = served
+			m["modelMismatchRequested"] = requested
+		}
+		// 模型级冷却也要落盘（429 限流与模型回落共用）：重启不该把「这个号
+		// 对这个模型有问题」忘掉。
+		if mc := a.ModelCooldownsSnapshot(); len(mc) > 0 {
+			m["modelCool"] = mc
+		}
+		accounts[a.Name] = m
 	}
 	return map[string]any{
 		"saved_at":    time.Now().Unix(),
@@ -751,6 +876,30 @@ func (p *Pool) ApplyState() {
 				a.DailyCycleDate = v
 			}
 			a.QuotaAt = int64Of(st["quotaAt"])
+		}
+		served, _ := st["modelMismatchServed"].(map[string]any)
+		requested, _ := st["modelMismatchRequested"].(map[string]any)
+		a.RestoreModelQuality(
+			int64Of(st["modelChecks"]),
+			int64Of(st["modelMismatches"]),
+			numOf(st["modelMismatchLast"]),
+			int64MapFrom(served),
+			int64MapFrom(requested),
+		)
+		if raw, ok := st["modelCool"].(map[string]any); ok && len(raw) > 0 {
+			cools := make(map[string]modelCooldown, len(raw))
+			for model, item := range raw {
+				m, _ := item.(map[string]any)
+				if m == nil {
+					continue
+				}
+				cools[model] = modelCooldown{
+					Until:  numOf(m["until"]),
+					Reason: strOf(m["reason"]),
+					Hits:   int(numOf(m["hits"])),
+				}
+			}
+			a.RestoreModelCooldowns(cools)
 		}
 	}
 }

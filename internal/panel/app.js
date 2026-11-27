@@ -495,6 +495,7 @@ function accMatch(a, f) {
   if (f === 'due') return !!accDue(a);
   if (f === 'disabled') return !!a.disabled;
   if (f === 'paused') return !!a.paused && !a.disabled;
+  if (f === 'fallback') return Number(a.model_mismatches || 0) > 0;
   if (f === 'ok') return accRank(a) === 0;
   if (f === 'cool') return accRank(a) === 1 && !a.disabled && !a.paused;
   return true;
@@ -506,6 +507,7 @@ const ACC_GET = {
   credit: a => Number(a.available || 0),
   ok: a => Number(a.success_count || 0),
   inflight: a => Number(a.inflight || 0),
+  fallback: a => Number(a.model_mismatches || 0),
   usage: a => Number((a.token_usage || {}).total_tokens || 0),
   due: a => { const d = accDue(a); return d ? d.days : 9999; },
   last: a => Number(a.last_success || 0),
@@ -665,11 +667,11 @@ function renderAccounts(list) {
   const pageRows = pgApply('accBody', 'acc', sortApply('acc', visible, ACC_GET, 'name', 1));
   sortMark('accBody', 'acc');
   if (!list.length) {
-    tb.innerHTML = '<tr><td colspan="10"><div class="empty"><div class="big">账号池是空的</div>点击右上角「添加账号」，用手机号 + 密码或验证码登录一个 Loomy 账号</div></td></tr>';
+    tb.innerHTML = '<tr><td colspan="11"><div class="empty"><div class="big">账号池是空的</div>点击右上角「添加账号」，用手机号 + 密码或验证码登录一个 Loomy 账号</div></td></tr>';
     return;
   }
   if (!visible.length) {
-    tb.innerHTML = '<tr><td colspan="10"><div class="empty">当前筛选没有匹配的账号</div></td></tr>';
+    tb.innerHTML = '<tr><td colspan="11"><div class="empty">当前筛选没有匹配的账号</div></td></tr>';
     return;
   }
   const now = Date.now();
@@ -685,6 +687,24 @@ function renderAccounts(list) {
     const lpLine = lp ? '<div class="hint" style="font-size:11.5px;color:var(--ink-3);margin-top:3px" title="' + esc(lpTip) + '">测活 ' +
       esc(probeVerdictText(lp.verdict)) + ' · ' + ago(new Date(lp.at * 1000).toISOString()) + '</div>' : '';
     const locks = modelLocksHtml(s.model_cooldowns, now);
+    // 模型一致性质量：mm = 回包 model 被静默换掉的次数，mc = 已核对次数。
+    const mm = Number(s.model_mismatches || 0);
+    const mc = Number(s.model_checks || 0);
+    const mrate = Number(s.model_mismatch_rate || 0);
+    const served = Object.entries(s.model_mismatch_served || {})
+      .sort((a, b) => b[1] - a[1]).slice(0, 6)
+      .map(([m, n]) => m + '×' + n).join('\n');
+    const mmTip = mm
+      ? '回包 model ≠ 请求 model：' + mm + ' 次 / 已核对 ' + mc + ' 次（' +
+        Math.round(mrate * 100) + '%）' +
+        (s.model_mismatch_last ? '\n最近：' + ago(new Date(s.model_mismatch_last * 1000).toISOString()) : '') +
+        (served ? '\n实际执行：\n' + served : '') +
+        '\n严格一致性开启时，这些请求会被丢弃并换号；此处计数用于识别低质量账号'
+      : (mc ? '已核对 ' + mc + ' 次，暂未发现模型回落' : '尚无模型核对样本');
+    const mmCell = mm
+      ? '<span class="tag ' + (mrate >= 0.3 && mm >= 5 ? 'bad' : 'warn') + '" title="' + esc(mmTip) + '">' +
+        mm + ' / ' + mc + ' · ' + Math.round(mrate * 100) + '%</span>'
+      : '<span class="muted" title="' + esc(mmTip) + '">—</span>';
     const avail = Number(s.available || 0);
     const pct = Math.min(100, Math.round(avail / maxCred * 100));
     // 额度口径 tooltip（抓包核对过的三分法）：每日登录后刷新 5000，扣费先活动后长期。
@@ -727,6 +747,7 @@ function renderAccounts(list) {
       '</div><div class="bar"><i style="width:' + pct + '%"></i></div></td>' +
       '<td class="num">' + (s.success_count || 0) + ' <span style="color:var(--ink-3)">/</span> <span style="color:var(--bad)">' + (s.err_total || 0) + '</span></td>' +
       '<td class="num">' + (s.inflight || 0) + '</td>' +
+      '<td class="num">' + mmCell + '</td>' +
       '<td class="num usage-cell" title="' + esc(usageTitle) + '"><span class="usage-line" aria-label="' + esc(usageTitle) + '">' +
         '<span class="usage-item usage-count"><b>' + req + '</b><em>次</em></span>' +
         '<span class="usage-item usage-total"><b>' + fmtTok(tu.total_tokens) + '</b><em>tok</em></span>' +
@@ -1143,6 +1164,16 @@ $('btnRefreshAll').onclick = async () => {
   } catch (e) { toast(e.message, 'err'); }
   finally { btn.disabled = false; btn.textContent = '全部刷新额度'; loadOverview(true); }
 };
+$('btnResetQuality').onclick = async () => {
+  if (!confirm('清零全部账号的「模型回落」统计？\n模型冷却与熔断不受影响，会按到期时间自然解除。')) return;
+  const btn = $('btnResetQuality');
+  btn.disabled = true;
+  try {
+    const d = await api('quality/reset', { method: 'POST' });
+    toast('已清零 ' + Number(d.accounts || 0) + ' 个账号的回落统计', 'ok');
+  } catch (e) { toast(e.message, 'err'); }
+  finally { btn.disabled = false; loadOverview(true); }
+};
 
 /* ── 模型 ─────────────────────────────────────────────────────────── */
 function fmtK(n) { n = Number(n || 0); return n >= 1000 ? Math.round(n / 1000) + 'K' : String(n); }
@@ -1390,7 +1421,7 @@ function reqMatch(e, f) {
   if (f.outcome === 'ok' && !ok) return false;
   if (f.outcome === 'fail' && ok) return false;
   if (f.q) {
-    const text = [e && e.ip, e && e.ua, e && e.model, e && e.account, e && e.rid, e && e.error]
+    const text = [e && e.ip, e && e.ua, e && e.model, e && e.served_model, e && e.account, e && e.rid, e && e.error]
       .filter(Boolean).join(' ').toLowerCase();
     for (const kw of f.q.toLowerCase().split(/\s+/).filter(Boolean)) {
       if (!text.includes(kw)) return false;
@@ -1408,9 +1439,12 @@ function requestLogText(e) {
   const when = e && e.t ? new Date(e.t * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—';
   const ok = Number(e && e.status || 0) >= 200 && Number(e && e.status || 0) < 300;
   const tok = Number(e && e.prompt || 0) + Number(e && e.completion || 0);
-  return [when, (e && e.status || '—') + (ok ? ' 成功' : ' 失败'), e && e.model || '—', e && e.account || '—',
+  const served = e && e.served_model && e.model_mismatch ? '（实际 ' + e.served_model + '）' : '';
+  return [when, (e && e.status || '—') + (ok ? ' 成功' : ' 失败'), (e && e.model || '—') + served, e && e.account || '—',
     e && e.ip || '—', e && e.ua || '—', fmtMs(e && e.latency_ms), fmtTok(tok) + ' tok',
-    e && e.points ? fmtPoints(e.points) + ' 积分' : '', e && e.ttfb_ms ? 'TTFB ' + fmtMs(e.ttfb_ms) : '',
+    e && e.points ? fmtPoints(e.points) + ' 积分' : '',
+    e && e.wasted_points ? '白烧 ' + fmtPoints(e.wasted_points) + ' 积分（回落丢弃）' : '',
+    e && e.ttfb_ms ? 'TTFB ' + fmtMs(e.ttfb_ms) : '',
     e && e.rid || '—'].filter(Boolean).join(' | ');
 }
 
@@ -1436,14 +1470,18 @@ function renderRequestTable() {
     return '<tr title="' + esc(requestLogText(e)) + '">' +
       '<td class="num">' + esc(when) + '</td>' +
       '<td>' + reqOutcomeTag(e) + '</td>' +
-      '<td>' + esc(e && e.model || '—') + '</td>' +
+      '<td>' + (e && e.model_mismatch
+        ? esc(e.model || '—') + ' <span class="tag warn" title="上游回包 model ≠ 请求 model">→ ' + esc(e.served_model || '?') + '</span>'
+        : esc(e && e.model || '—')) + '</td>' +
       '<td>' + esc(e && e.account || '—') + '</td>' +
       '<td class="num">' + reqToolCell(e) + '</td>' +
       '<td>' + (ip ? '<span class="clip ip" title="' + esc(ip) + '">' + esc(ip) + '</span>' : '<span class="muted">—</span>') + '</td>' +
       '<td>' + (ua ? '<span class="clip" title="' + esc(ua) + '">' + esc(ua) + '</span>' : '<span class="muted">—</span>') + '</td>' +
       '<td class="num">' + fmtMs(e && e.latency_ms) + '</td>' +
       '<td class="num">' + fmtTok(Number(e && e.prompt || 0) + Number(e && e.completion || 0)) + '</td>' +
-      '<td class="num">' + (e && e.points ? fmtPoints(e.points) : '<span class="muted">—</span>') + '</td>' +
+      '<td class="num">' + (e && e.wasted_points
+        ? '<span class="tag warn" title="被丢弃的回落响应，上游可能已扣积分">⚠ ' + fmtPoints(e.wasted_points) + '</span>'
+        : (e && e.points ? fmtPoints(e.points) : '<span class="muted">—</span>')) + '</td>' +
       '<td>' + (rid ? '<span class="clip rid" title="' + esc(rid) + '">' + esc(rid) + '</span>' : '<span class="muted">—</span>') + '</td>' +
       '</tr>';
   }).join('') || '<tr><td colspan="11" class="empty">' +
@@ -1603,6 +1641,12 @@ const CFG_MAP = {
   breaker_cooldown_seconds: 'breaker_cooldown_seconds',
   breaker_cooldown_max_seconds: 'breaker_cooldown_max_seconds',
   timeout_seconds: 'timeout_seconds', max_retries: 'max_retries',
+  model_mismatch_cooldown_seconds: 'model_mismatch_cooldown_seconds',
+  model_mismatch_retries: 'model_mismatch_retries',
+  model_mismatch_block_after: 'model_mismatch_block_after',
+  model_mismatch_block_seconds: 'model_mismatch_block_seconds',
+  quality_fallback_min: 'quality_fallback_min', quality_fallback_rate: 'quality_fallback_rate',
+  strict_model_match: 'strict_model_match', auto_pause_low_quality: 'auto_pause_low_quality',
   usage_max_entries: 'usage_max_entries',
   upstream: 'upstream', account_base: 'account_base', account_appid: 'account_appid',
   access_key_id: 'access_key_id', access_key_secret: 'access_key_secret',
@@ -1616,7 +1660,10 @@ const NUM_FIELDS = ['pick_top_n', 'max_inflight_per_account', 'balance_floor', '
   'session_probe_seconds', 'session_drop_hits', 'daily_tail_points', 'keepalive_min_tokens',
   'soft_rate_base_seconds', 'soft_rate_max_seconds', 'cooldown_seconds', 'not_found_cooldown_seconds',
   'breaker_threshold', 'breaker_cooldown_seconds', 'breaker_cooldown_max_seconds',
-  'timeout_seconds', 'max_retries', 'usage_max_entries'];
+  'timeout_seconds', 'max_retries', 'usage_max_entries',
+  'model_mismatch_cooldown_seconds', 'model_mismatch_retries',
+  'model_mismatch_block_after', 'model_mismatch_block_seconds',
+  'quality_fallback_min', 'quality_fallback_rate'];
 // 保存后本机密钥可能要换（追加了新 key）：collectConfig 里把控件值透传后端。
 function isMasked(v) { return typeof v === 'string' && v.indexOf('已设置') >= 0; }
 

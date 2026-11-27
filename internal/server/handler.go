@@ -34,14 +34,25 @@ type Handler struct {
 
 	reqSeq  atomic.Int64
 	started time.Time
+
+	// ModelAliases 归一化后的别名表（内置 + config.model_aliases），见 modelcheck.go。
+	ModelAliases map[string]string
+	// fallbackGuard 同一模型被多个账号回落的全局判定。
+	fallbackGuard *fallbackGuard
 }
 
 // New 构造 handler。
 func New(cfg *config.Config, p *pool.Pool, up *upstream.Client, ledger *usage.Ledger) *Handler {
+	var aliases []string
+	if cfg != nil {
+		aliases = cfg.ModelAliases
+	}
 	return &Handler{
 		Cfg: cfg, Pool: p, Upstream: up, Ledger: ledger,
-		Models:  NewModelCache(up),
-		started: time.Now(),
+		Models:        NewModelCache(up),
+		started:       time.Now(),
+		ModelAliases:  buildModelAliases(aliases),
+		fallbackGuard: newFallbackGuard(),
 	}
 }
 
@@ -144,11 +155,15 @@ func (h *Handler) metrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(&b, "loomy2api_accounts_cooling %v\n", ov["cooling"])
 	fmt.Fprintf(&b, "loomy2api_requests_total %v\n", ov["requests"])
 	fmt.Fprintf(&b, "loomy2api_points_used_total %v\n", ov["points_used"])
+	fmt.Fprintf(&b, "loomy2api_model_checks_total %v\n", ov["model_checks"])
+	fmt.Fprintf(&b, "loomy2api_model_mismatch_total %v\n", ov["model_mismatches"])
 
 	if w24 := h.Ledger.Summary(map[string]int64{"24h": 86400})["24h"]; w24 != nil {
 		fmt.Fprintf(&b, "loomy2api_requests_24h %d\n", w24.Total)
 		fmt.Fprintf(&b, "loomy2api_prompt_tokens_24h %d\n", w24.Prompt)
 		fmt.Fprintf(&b, "loomy2api_completion_tokens_24h %d\n", w24.Completion)
+		fmt.Fprintf(&b, "loomy2api_model_mismatch_24h %d\n", w24.ModelMismatch)
+		fmt.Fprintf(&b, "loomy2api_wasted_points_24h %d\n", w24.WastedPoints)
 	}
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
@@ -372,7 +387,7 @@ func (h *Handler) chatOnce(w http.ResponseWriter, r *http.Request, req map[strin
 	var lastStatus int
 	var lastBody string
 
-	for attempt := 0; attempt <= h.Cfg.MaxRetries; attempt++ {
+	for attempt := 0; attempt <= h.attemptLimit(); attempt++ {
 		acc, err := h.Pool.Acquire(tried, model, skey)
 		if err != nil {
 			if len(tried) == 0 {
@@ -397,17 +412,25 @@ func (h *Handler) chatOnce(w http.ResponseWriter, r *http.Request, req map[strin
 		if resp.Status == http.StatusOK {
 			var obj map[string]any
 			usageObj := map[string]any{}
+			served := ""
 			if err := json.Unmarshal([]byte(body), &obj); err == nil {
 				usageObj, _ = obj["usage"].(map[string]any)
-				// 上游静默回落到默认模型时，响应里的 model 会变成别的名字：这次请求
-				// 算"成功"但执行的不是客户端要的模型，且按默认模型扣分。strict 校验
-				// 之外再留一条证据，免得 rogue 模型名悄悄烧钱。
-				if got := str(obj["model"]); got != "" && !strings.EqualFold(got, model) &&
-					!strings.EqualFold(strings.TrimPrefix(got, "imodel/"), strings.TrimPrefix(model, "imodel/")) {
-					log.Printf("[model] ⚠️ 上游回落：请求 %s，实际执行 %s（客户端会拿到错答案且账单按后者算）", model, got)
-				}
+				served = str(obj["model"])
 			}
 			pts, prompt, completion, reasoning := usageParts(usageObj)
+			mismatch, global := h.modelGuard(acc, model, served, "chat", skey)
+			if mismatch && h.Cfg != nil && h.Cfg.StrictModelMatch {
+				// 上游静默换了模型：这个 200 不能交付。记为本次尝试失败，
+				// 用没试过的账号重试；全部账号都失败时返回明确错误，
+				// 而不是把错模型的答案当成功发给客户端。
+				lastStatus, lastBody = http.StatusBadGateway, modelMismatchJSON(model, served)
+				h.logCall(acc, model, http.StatusBadGateway, time.Since(started), "模型回落，丢弃并换号")
+				h.recordModelMismatch(r, "chat", acc, model, served, pts, started)
+				if global {
+					break
+				}
+				continue
+			}
 			h.Pool.ReportSuccess(acc, skey, model, pts)
 			h.record(usage.Record{
 				Account: acc.Name, Model: model, Kind: "chat", Status: 200,
@@ -415,9 +438,16 @@ func (h *Handler) chatOnce(w http.ResponseWriter, r *http.Request, req map[strin
 				Points: pts, LatencyMs: time.Since(started).Milliseconds(),
 				ClientIP: clientIP(r), UserAgent: ua(r), RequestID: rid(resp.Header),
 				ToolsDeclared: declTools(req), ToolCalls: toolCallsIn(obj),
+				ServedModel: served, ModelMismatch: mismatch,
 			})
 			h.logCall(acc, model, 200, time.Since(started), usageSummary(prompt, completion, pts, reasoning))
 			w.Header().Set("X-Loomy-Account", acc.Name)
+			if served != "" {
+				w.Header().Set("X-Loomy-Served-Model", served)
+			}
+			if mismatch {
+				w.Header().Set("X-Loomy-Model-Mismatch", "1")
+			}
 			if id := rid(resp.Header); id != "" {
 				w.Header().Set("X-Request-Id", id)
 			}
@@ -452,48 +482,85 @@ func (h *Handler) chatAggregated(w http.ResponseWriter, r *http.Request, req map
 	sreq := cloneMap(req)
 	sreq["stream"] = true
 
-	// 先发 200 + chunked，并周期性写空白保活，绕开反代/CF 的 60~100s 504。
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	flusher, _ := w.(http.Flusher)
-	if flusher != nil {
-		flusher.Flush()
-	}
-
+	// 200 + chunked 与保活要等「第一个账号的 model 核对通过」之后再发：
+	// 否则模型回落时响应头已经写死 200，只能把错误塞进 200 的 body，
+	// 客户端会把一次失败当成功。核对通过后照旧周期性写空白，绕开反代 504。
 	stopKeepalive := make(chan struct{})
 	done := make(chan struct{})
-	if flusher != nil {
-		go func() {
-			t := time.NewTicker(15 * time.Second)
-			defer t.Stop()
-			for {
-				select {
-				case <-stopKeepalive:
-					return
-				case <-done:
-					return
-				case <-t.C:
-					// JSON 合法前导空白
-					_, _ = io.WriteString(w, strings.Repeat(" ", 8))
-					flusher.Flush()
-				}
-			}
-		}()
+	var keepaliveWG sync.WaitGroup
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			close(stopKeepalive)
+			close(done)
+		})
+		// 等保活协程真正退出：否则它可能正卡在 WriteString，和最终 body
+		// 并发写同一个 ResponseWriter。
+		keepaliveWG.Wait()
 	}
-	defer func() {
-		close(stopKeepalive)
-		close(done)
-	}()
+	var readyOnce sync.Once
+	wroteHeader := false
+	ready := func(served string) {
+		readyOnce.Do(func() {
+			wroteHeader = true
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			if served != "" {
+				w.Header().Set("X-Loomy-Served-Model", served)
+			}
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			if flusher != nil {
+				flusher.Flush()
+				keepaliveWG.Add(1)
+				go func() {
+					defer keepaliveWG.Done()
+					t := time.NewTicker(15 * time.Second)
+					defer t.Stop()
+					for {
+						select {
+						case <-stopKeepalive:
+							return
+						case <-done:
+							return
+						case <-t.C:
+							// JSON 合法前导空白
+							_, _ = io.WriteString(w, strings.Repeat(" ", 8))
+							flusher.Flush()
+						}
+					}
+				}()
+			}
+		})
+	}
+	defer stop()
 
-	obj, status, err := h.collectStream(r.Context(), sreq, model, skey, extra)
+	obj, status, err := h.collectStreamReady(r.Context(), sreq, model, skey, extra, ready)
 	if err != nil {
+		if status == 0 {
+			status = http.StatusBadGateway
+		}
+		// 还没发响应头 → 按真实状态码回错误；已经发过 200（保活已启动）→
+		// 只能沿用现有约定，在 200 的 body 里写错误对象。
+		if !wroteHeader {
+			var mmErr *modelMismatchError
+			if errors.As(err, &mmErr) {
+				h.recordModelMismatch(r, "chat", nil, mmErr.requested, mmErr.served, 0, started)
+			}
+			h.fail(w, r, "chat", model, nil, status, err.Error(), started)
+			return
+		}
+		// 先停保活再写最终 body：两边并发写同一个 ResponseWriter 会把字节
+		// 交错进 JSON（net/http 的 ResponseWriter 不保证并发安全）。
+		stop()
 		h.noteFail(r, "chat", model, nil, status, err.Error(), started)
 		writeJSON(w, map[string]any{"error": map[string]any{
 			"message": err.Error(), "type": "upstream_error", "code": status,
 		}})
 		return
 	}
+	ready("")
+	stop()
 	h.logCall(nil, model, 200, time.Since(started), "流式聚合（长任务）")
 	buf, _ := json.Marshal(obj)
 	_, _ = w.Write(buf)
@@ -505,6 +572,13 @@ func (h *Handler) chatAggregated(w http.ResponseWriter, r *http.Request, req map
 // 请求体可能是 stream:false，而这里按 SSE 解析响应——不覆盖的话上游返回普通 JSON，
 // 解析器读到 0 帧，客户端会拿到一个空回答。
 func (h *Handler) collectStream(ctx context.Context, req map[string]any, model, skey string, extra map[string]string) (map[string]any, int, error) {
+	return h.collectStreamReady(ctx, req, model, skey, extra, nil)
+}
+
+// collectStreamReady 同 collectStream，但在一份响应的 model 核对通过、开始消耗
+// 剩余流之前回调 onReady(served)。长任务聚合用它把「写 200 响应头」推迟到
+// 确认不是回落之后，避免先写了 200 再只能把错误塞进成功响应体。
+func (h *Handler) collectStreamReady(ctx context.Context, req map[string]any, model, skey string, extra map[string]string, onReady func(served string)) (map[string]any, int, error) {
 	upReq := cloneMap(req)
 	upReq["stream"] = true
 
@@ -514,7 +588,7 @@ func (h *Handler) collectStream(ctx context.Context, req map[string]any, model, 
 	// 502 会让 agent 侧（Codex/Claude Code）看不出该退避还是该换网关。
 	status := http.StatusBadGateway
 
-	for attempt := 0; attempt <= h.Cfg.MaxRetries; attempt++ {
+	for attempt := 0; attempt <= h.attemptLimit(); attempt++ {
 		acc, err := h.Pool.Acquire(tried, model, skey)
 		if err != nil {
 			if len(tried) == 0 {
@@ -541,22 +615,54 @@ func (h *Handler) collectStream(ctx context.Context, req map[string]any, model, 
 			continue
 		}
 
-		agg := newAggregator()
 		sc := newSSEStream(resp.Body)
-		for {
-			obj, ok, serr := sc.Next()
-			if serr != nil {
-				lastErr = serr
+		// 先看开头几帧的 model：长任务可能生成几分钟，等整条流结束再核对
+		// 等于白等（还白烧上游额度）。不一致就尽早断开换号。
+		pk := peekSSEModel(sc, 3)
+		if pk.err != nil && len(pk.frames) == 0 {
+			_ = resp.Body.Close()
+			h.Pool.Release(acc)
+			status = http.StatusBadGateway
+			lastErr = pk.err
+			continue
+		}
+		served := pk.model
+		mismatch, global := h.modelGuard(acc, model, served, "chat", skey)
+		if mismatch && h.Cfg != nil && h.Cfg.StrictModelMatch {
+			_ = resp.Body.Close()
+			h.Pool.Release(acc)
+			status = http.StatusBadGateway
+			lastErr = &modelMismatchError{requested: model, served: served}
+			if global {
 				break
 			}
-			if !ok {
-				break
-			}
+			continue
+		}
+
+		if onReady != nil {
+			onReady(served)
+			onReady = nil
+		}
+
+		agg := newAggregator()
+		for _, obj := range pk.frames {
 			agg.Feed(obj)
+		}
+		if !pk.eof {
+			for {
+				obj, ok, serr := sc.Next()
+				if serr != nil {
+					lastErr = serr
+					break
+				}
+				if !ok {
+					break
+				}
+				agg.Feed(obj)
+			}
 		}
 		_ = resp.Body.Close()
 		h.Pool.Release(acc)
-
 		out := agg.Result(model)
 		pts, prompt, completion, reasoning := usageParts(agg.Usage())
 		h.Pool.ReportSuccess(acc, skey, model, pts)
@@ -565,6 +671,7 @@ func (h *Handler) collectStream(ctx context.Context, req map[string]any, model, 
 			Prompt: prompt, Completion: completion, Reasoning: reasoning, Points: pts,
 			LatencyMs:     time.Since(started).Milliseconds(),
 			ToolsDeclared: declTools(req), ToolCalls: toolCallsIn(out),
+			ServedModel: served, ModelMismatch: mismatch,
 		})
 		return out, 0, nil
 	}
@@ -582,8 +689,12 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 	var lastBody string
 	var lastResp *upstream.Response
 	var lastAcc *pool.Account
+	var stream *SSEStream
+	var peek peekedSSE
+	var served string
+	var mismatch bool
 
-	for attempt := 0; attempt <= h.Cfg.MaxRetries; attempt++ {
+	for attempt := 0; attempt <= h.attemptLimit(); attempt++ {
 		acc, err := h.Pool.Acquire(tried, model, skey)
 		if err != nil {
 			if len(tried) == 0 {
@@ -602,7 +713,32 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 			continue
 		}
 		if resp.Status == http.StatusOK {
-			lastResp, lastAcc = resp, acc
+			// 先预读开头几帧取 model，再决定是否交付：SSE 一旦写了 200 就
+			// 没法回头换号，所以模型核对必须发生在写响应头之前。预读的帧
+			// 会原样先发给客户端，不吞内容、也不多等一整条流。
+			st := newSSEStream(resp.Body)
+			pk := peekSSEModel(st, 3)
+			if pk.err != nil && len(pk.frames) == 0 {
+				_ = resp.Body.Close()
+				h.Pool.Release(acc)
+				h.Pool.ReportFailure(acc, 0, pk.err.Error(), skey, model)
+				lastStatus, lastBody = http.StatusBadGateway, pk.err.Error()
+				continue
+			}
+			mm, global := h.modelGuard(acc, model, pk.model, "chat", skey)
+			if mm && h.Cfg != nil && h.Cfg.StrictModelMatch {
+				_ = resp.Body.Close()
+				h.Pool.Release(acc)
+				lastStatus, lastBody = http.StatusBadGateway, modelMismatchJSON(model, pk.model)
+				h.logCall(acc, model, http.StatusBadGateway, time.Since(started), "模型回落，丢弃并换号")
+				h.recordModelMismatch(r, "chat", acc, model, pk.model, 0, started)
+				if global {
+					break
+				}
+				continue
+			}
+			lastResp, lastAcc, stream, peek = resp, acc, st, pk
+			served, mismatch = pk.model, mm
 			break
 		}
 		body := resp.BodyText()
@@ -628,23 +764,21 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.Header().Set("X-Loomy-Account", lastAcc.Name)
+	if served != "" {
+		w.Header().Set("X-Loomy-Served-Model", served)
+	}
+	if mismatch {
+		w.Header().Set("X-Loomy-Model-Mismatch", "1")
+	}
 	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
 
 	var firstAt time.Time
 	agg := newAggregator()
 	toolCalls := 0
+	aborted := false
 
-	sc := newSSEStream(lastResp.Body)
-	for {
-		obj, ok, err := sc.Next()
-		if err != nil {
-			// 上游断流：保留已拿到的部分，收尾由下面的统一兜底负责。
-			break
-		}
-		if !ok {
-			break
-		}
+	emit := func(obj map[string]any) bool {
 		if firstAt.IsZero() {
 			firstAt = time.Now()
 		}
@@ -655,13 +789,37 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 		}
 		buf, err := json.Marshal(obj)
 		if err != nil {
-			continue
+			return true
 		}
 		if _, err := fmt.Fprintf(w, "data: %s\n\n", buf); err != nil {
-			break
+			return false
 		}
 		if flusher != nil {
 			flusher.Flush()
+		}
+		return true
+	}
+
+	for _, obj := range peek.frames {
+		if !emit(obj) {
+			aborted = true
+			break
+		}
+	}
+	if !aborted && !peek.eof {
+		for {
+			obj, ok, err := stream.Next()
+			if err != nil {
+				// 上游断流：保留已拿到的部分，收尾由下面的统一兜底负责。
+				break
+			}
+			if !ok {
+				break
+			}
+			if !emit(obj) {
+				aborted = true
+				break
+			}
 		}
 	}
 	// 上游的 [DONE] 只是结束标记、不会被转发，所以这里必须补发恰好一个。
@@ -683,6 +841,7 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 		LatencyMs: elapsed.Milliseconds(), TTFBMs: ttfb,
 		ClientIP: clientIP(r), UserAgent: ua(r),
 		ToolsDeclared: declTools(req), ToolCalls: toolCalls,
+		ServedModel: served, ModelMismatch: mismatch,
 	})
 	h.logStream(lastAcc, model, elapsed, ttfb, completion, reasoning, pts)
 }
@@ -721,6 +880,10 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 	}
 	obj, status, err := h.collectStream(r.Context(), chatReq, model, skey, extra)
 	if err != nil {
+		var mmErr *modelMismatchError
+		if errors.As(err, &mmErr) {
+			h.recordModelMismatch(r, "responses", nil, mmErr.requested, mmErr.served, 0, started)
+		}
 		h.fail(w, r, "responses", model, nil, status, err.Error(), started)
 		return
 	}
@@ -736,9 +899,13 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 	var tried []string
 	var acc *pool.Account
 	var resp *upstream.Response
+	var stream *SSEStream
+	var peek peekedSSE
+	var served string
+	var mismatch bool
 	var lastStatus int
 	var lastBody string
-	for attempt := 0; attempt <= h.Cfg.MaxRetries; attempt++ {
+	for attempt := 0; attempt <= h.attemptLimit(); attempt++ {
 		a, err := h.Pool.Acquire(tried, model, skey)
 		if err != nil {
 			if len(tried) == 0 {
@@ -757,7 +924,29 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 			continue
 		}
 		if rs.Status == http.StatusOK {
-			acc, resp = a, rs
+			st := newSSEStream(rs.Body)
+			pk := peekSSEModel(st, 3)
+			if pk.err != nil && len(pk.frames) == 0 {
+				_ = rs.Body.Close()
+				h.Pool.Release(a)
+				h.Pool.ReportFailure(a, 0, pk.err.Error(), skey, model)
+				lastStatus, lastBody = http.StatusBadGateway, pk.err.Error()
+				continue
+			}
+			mm, global := h.modelGuard(a, model, pk.model, "responses", skey)
+			if mm && h.Cfg != nil && h.Cfg.StrictModelMatch {
+				_ = rs.Body.Close()
+				h.Pool.Release(a)
+				lastStatus, lastBody = http.StatusBadGateway, modelMismatchJSON(model, pk.model)
+				h.logCall(a, model, http.StatusBadGateway, time.Since(started), "模型回落，丢弃并换号")
+				h.recordModelMismatch(r, "responses", a, model, pk.model, 0, started)
+				if global {
+					break
+				}
+				continue
+			}
+			acc, resp, stream, peek = a, rs, st, pk
+			served, mismatch = pk.model, mm
 			break
 		}
 		body := rs.BodyText()
@@ -782,6 +971,12 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.Header().Set("X-Loomy-Account", acc.Name)
+	if served != "" {
+		w.Header().Set("X-Loomy-Served-Model", served)
+	}
+	if mismatch {
+		w.Header().Set("X-Loomy-Model-Mismatch", "1")
+	}
 	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
 	emit := func(ev bridge.SSEEvent) {
@@ -795,18 +990,29 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 		}
 	}
 
-	st := bridge.NewResponsesStreamer(model, "")
+	// 回包的 model 已被核对过；翻译层用实际执行的模型，别把请求名伪装成结果。
+	shown := model
+	if served != "" {
+		shown = served
+	}
+	st := bridge.NewResponsesStreamer(shown, "")
 	for _, ev := range st.Start() {
 		emit(ev)
 	}
-	sc := newSSEStream(resp.Body)
-	for {
-		obj, ok, err := sc.Next()
-		if err != nil || !ok {
-			break
-		}
+	for _, obj := range peek.frames {
 		for _, ev := range st.Feed(obj) {
 			emit(ev)
+		}
+	}
+	if !peek.eof {
+		for {
+			obj, ok, err := stream.Next()
+			if err != nil || !ok {
+				break
+			}
+			for _, ev := range st.Feed(obj) {
+				emit(ev)
+			}
 		}
 	}
 	for _, ev := range st.Finish() {
@@ -820,6 +1026,7 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 		Prompt: prompt, Completion: completion, Reasoning: reasoning, Points: pts,
 		LatencyMs: time.Since(started).Milliseconds(),
 		ClientIP:  clientIP(r), UserAgent: ua(r),
+		ServedModel: served, ModelMismatch: mismatch,
 	})
 	h.logStream(acc, model, time.Since(started), 0, completion, reasoning, pts)
 }
@@ -863,6 +1070,10 @@ func (h *Handler) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	obj, status, err := h.collectStream(r.Context(), chatReq, model, skey, extra)
 	if err != nil {
+		var mmErr *modelMismatchError
+		if errors.As(err, &mmErr) {
+			h.recordModelMismatch(r, "messages", nil, mmErr.requested, mmErr.served, 0, started)
+		}
 		h.noteFail(r, "messages", model, nil, status, err.Error(), started)
 		writeAnthropicErr(w, status, err.Error())
 		return
@@ -884,9 +1095,13 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 	var tried []string
 	var acc *pool.Account
 	var resp *upstream.Response
+	var stream *SSEStream
+	var peek peekedSSE
+	var served string
+	var mismatch bool
 	var lastStatus int
 	var lastBody string
-	for attempt := 0; attempt <= h.Cfg.MaxRetries; attempt++ {
+	for attempt := 0; attempt <= h.attemptLimit(); attempt++ {
 		a, err := h.Pool.Acquire(tried, model, skey)
 		if err != nil {
 			if len(tried) == 0 {
@@ -906,7 +1121,29 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 			continue
 		}
 		if rs.Status == http.StatusOK {
-			acc, resp = a, rs
+			st := newSSEStream(rs.Body)
+			pk := peekSSEModel(st, 3)
+			if pk.err != nil && len(pk.frames) == 0 {
+				_ = rs.Body.Close()
+				h.Pool.Release(a)
+				h.Pool.ReportFailure(a, 0, pk.err.Error(), skey, model)
+				lastStatus, lastBody = http.StatusBadGateway, pk.err.Error()
+				continue
+			}
+			mm, global := h.modelGuard(a, model, pk.model, "messages", skey)
+			if mm && h.Cfg != nil && h.Cfg.StrictModelMatch {
+				_ = rs.Body.Close()
+				h.Pool.Release(a)
+				lastStatus, lastBody = http.StatusBadGateway, modelMismatchMessage(model, pk.model)
+				h.logCall(a, model, http.StatusBadGateway, time.Since(started), "模型回落，丢弃并换号")
+				h.recordModelMismatch(r, "messages", a, model, pk.model, 0, started)
+				if global {
+					break
+				}
+				continue
+			}
+			acc, resp, stream, peek = a, rs, st, pk
+			served, mismatch = pk.model, mm
 			break
 		}
 		body := rs.BodyText()
@@ -928,6 +1165,12 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 	defer h.Pool.Release(acc)
 	defer resp.Body.Close()
 
+	if served != "" {
+		w.Header().Set("X-Loomy-Served-Model", served)
+	}
+	if mismatch {
+		w.Header().Set("X-Loomy-Model-Mismatch", "1")
+	}
 	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
 	emit := func(ev bridge.Event) {
@@ -941,18 +1184,28 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 		}
 	}
 
-	st := bridge.NewStreamTranslator(model, "")
+	shown := model
+	if served != "" {
+		shown = served
+	}
+	st := bridge.NewStreamTranslator(shown, "")
 	for _, ev := range st.Start() {
 		emit(ev)
 	}
-	sc := newSSEStream(resp.Body)
-	for {
-		obj, ok, err := sc.Next()
-		if err != nil || !ok {
-			break
-		}
+	for _, obj := range peek.frames {
 		for _, ev := range st.Feed(obj) {
 			emit(ev)
+		}
+	}
+	if !peek.eof {
+		for {
+			obj, ok, err := stream.Next()
+			if err != nil || !ok {
+				break
+			}
+			for _, ev := range st.Feed(obj) {
+				emit(ev)
+			}
 		}
 	}
 	for _, ev := range st.Finish() {
@@ -966,6 +1219,7 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 		Prompt: prompt, Completion: completion, Reasoning: reasoning, Points: pts,
 		LatencyMs: time.Since(started).Milliseconds(),
 		ClientIP:  clientIP(r), UserAgent: ua(r),
+		ServedModel: served, ModelMismatch: mismatch,
 	})
 }
 
@@ -994,7 +1248,7 @@ func (h *Handler) passthrough(suffix, kind string) http.HandlerFunc {
 		var lastAcc *pool.Account
 		var lastStatus int
 		var lastBody string
-		for attempt := 0; attempt <= h.Cfg.MaxRetries; attempt++ {
+		for attempt := 0; attempt <= h.attemptLimit(); attempt++ {
 			acc, err := h.Pool.Acquire(tried, model, "")
 			if err != nil {
 				if len(tried) == 0 {
@@ -1017,19 +1271,40 @@ func (h *Handler) passthrough(suffix, kind string) http.HandlerFunc {
 			if resp.Status == http.StatusOK {
 				var obj map[string]any
 				usageObj := map[string]any{}
+				served := ""
 				if json.Unmarshal([]byte(out), &obj) == nil {
 					usageObj, _ = obj["usage"].(map[string]any)
+					served = str(obj["model"])
 				}
+				// embeddings / images 也可能被上游静默换模型；响应里带 model 就核对，
+				// 不带（多数生图响应）则无法判断，按未知放行。
 				pts, prompt, completion, reasoning := usageParts(usageObj)
+				mismatch, global := h.modelGuard(acc, model, served, kind, "")
+				if mismatch && h.Cfg != nil && h.Cfg.StrictModelMatch {
+					lastStatus, lastBody = http.StatusBadGateway, modelMismatchJSON(model, served)
+					h.logCall(acc, model, http.StatusBadGateway, time.Since(started), "模型回落，丢弃并换号")
+					h.recordModelMismatch(r, kind, acc, model, served, pts, started)
+					if global {
+						break
+					}
+					continue
+				}
 				h.Pool.ReportSuccess(acc, "", model, pts)
 				h.record(usage.Record{
 					Account: acc.Name, Model: model, Kind: kind, Status: 200,
 					Prompt: prompt, Completion: completion, Reasoning: reasoning, Points: pts,
 					LatencyMs: time.Since(started).Milliseconds(),
 					ClientIP:  clientIP(r), UserAgent: ua(r),
+					ServedModel: served, ModelMismatch: mismatch,
 				})
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				w.Header().Set("X-Loomy-Account", acc.Name)
+				if served != "" {
+					w.Header().Set("X-Loomy-Served-Model", served)
+				}
+				if mismatch {
+					w.Header().Set("X-Loomy-Model-Mismatch", "1")
+				}
 				w.WriteHeader(200)
 				_, _ = io.WriteString(w, out)
 				return
@@ -1091,6 +1366,9 @@ func (h *Handler) resolveModel(ctx context.Context, payload map[string]any) stri
 			model = "imodel/" + model
 		}
 	}
+	// 已知别名 → 目录里的真实 id（如官方 1017 id → 上游简写 id）。
+	// 放在补前缀之后：别名表两边都归一化过，不依赖 imodel/ 前缀。
+	model = canonicalModelFrom(model, h.catalog(ctx), h.ModelAliases)
 	if payload != nil {
 		payload["model"] = model
 		// 只有 image_tag_models 白名单里的模型才转 <image_base64> 标记，其余透传 image_url
@@ -1127,6 +1405,9 @@ func (h *Handler) WarmCatalog(ctx context.Context) int {
 // knownModel 判断裸 id 是否就是上游目录里的模型（命中则不补 imodel/ 前缀）。
 // 目录拉不到时返回 false，退回旧的补前缀行为。
 func (h *Handler) knownModel(ctx context.Context, id string) bool {
+	// 这里必须用**精确**匹配：目录里是 imodel/spark-x 时，裸 spark-x 仍需补前缀，
+	// 否则会把一个上游不一定认的裸 id 直接送出去。宽松匹配只用于放行校验
+	// （catalogHas），两者语义不同。
 	for _, m := range h.catalog(ctx) {
 		if m.ID == id {
 			return true
@@ -1164,13 +1445,7 @@ func (h *Handler) catalogHas(ctx context.Context, model string) bool {
 	if len(list) == 0 {
 		return true // 目录还没拉到：放行，由上游自己判
 	}
-	id := strings.TrimPrefix(model, "imodel/")
-	for _, m := range list {
-		if strings.EqualFold(strings.TrimPrefix(m.ID, "imodel/"), id) {
-			return true
-		}
-	}
-	return false
+	return h.catalogMatch(model, list)
 }
 
 // rejectUnknownModel 目录里没有这个模型就直接 404（OpenAI 形态），不打上游。
