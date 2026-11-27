@@ -41,6 +41,11 @@ type Options struct {
 	DeadModelTTL time.Duration
 	// ModelMismatchRetries 因模型回落额外重试的次数（0 = 走 max_retries）。
 	ModelMismatchRetries int
+	// BusyCool 上游服务级繁忙（全局 429）时给该账号的极短冷却。
+	// 这类错误与账号无关，长时间冻号会把整个池子打空；0 = 不冷却。
+	BusyCool float64
+	// ModelUnavailableCool 上游「该模型暂无 provider」时的模型级冷却时长。
+	ModelUnavailableCool float64
 	// AutoPauseLowQuality 回落率达标的账号自动暂停选号。
 	AutoPauseLowQuality bool
 	QualityFallbackMin  int
@@ -62,6 +67,9 @@ func DefaultOptions() Options {
 		BreakerMax:       1800,
 		StickyTTL:        1800,
 		StickyMaxEntries: 2000,
+
+		BusyCool:             3,
+		ModelUnavailableCool: 90,
 
 		SessionProbeSeconds: 120,
 		SessionDropHits:     3,
@@ -606,6 +614,17 @@ func (p *Pool) ReportFailure(a *Account, status int, body, sessionKey, model str
 	case FaultModelLimit:
 		// 模型级限流：只锁该模型，换模型立即可用
 		a.CoolModel(model, opts.SoftRateBase, "模型级限流")
+	case FaultModelUnavailable:
+		// 上游该模型暂时没有可用 provider：模型级故障，短冷却即可，
+		// 不罚账号（旧实现走 FaultModelLimit → 600s，一个上游抖动就把
+		// 全池账号在该模型上锁死 10 分钟）。
+		a.CoolModel(model, opts.ModelUnavailableCool, "上游模型暂不可用")
+	case FaultUpstreamBusy:
+		// 上游全局繁忙：与账号无关。只做极短冷却，防止并发请求瞬间再撞同一个号；
+		// 不做 600s 级软冷却、不累计熔断（否则高并发下整个池子会被冻干 → 全线 503）。
+		if opts.BusyCool > 0 {
+			a.Cool(opts.BusyCool, CoolSoft, truncate(body, 120))
+		}
 	case FaultRateLimit:
 		a.CoolSoft(opts.SoftRateBase, opts.SoftRateMax, truncate(body, 120), ResetAtFromBody(body))
 	case FaultSession:

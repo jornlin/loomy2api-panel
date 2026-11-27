@@ -911,6 +911,8 @@ func poolOptions(cfg *config.Config) pool.Options {
 		DeadModelTTL:        time.Duration(cfg.DeadModelTTLDays) * 24 * time.Hour,
 
 		ModelMismatchRetries: cfg.ModelMismatchRetries,
+		BusyCool:             float64(cfg.BusyCooldownSeconds),
+		ModelUnavailableCool: float64(cfg.ModelUnavailableCooldownSeconds),
 		AutoPauseLowQuality:  cfg.AutoPauseLowQuality,
 		QualityFallbackMin:   cfg.QualityFallbackMin,
 		QualityFallbackRate:  cfg.QualityFallbackRate,

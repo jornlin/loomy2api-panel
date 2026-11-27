@@ -387,8 +387,8 @@ func (h *Handler) chatOnce(w http.ResponseWriter, r *http.Request, req map[strin
 	var lastStatus int
 	var lastBody string
 
-	for attempt := 0; attempt <= h.attemptLimit(); attempt++ {
-		acc, err := h.Pool.Acquire(tried, model, skey)
+	for attempt := 0; attempt <= h.maxAttempts(); attempt++ {
+		acc, err := h.acquireWithGrace(r.Context(), tried, model, skey)
 		if err != nil {
 			if len(tried) == 0 {
 				h.fail(w, r, "chat", model, nil, http.StatusServiceUnavailable, err.Error(), started)
@@ -404,7 +404,11 @@ func (h *Handler) chatOnce(w http.ResponseWriter, r *http.Request, req map[strin
 			h.Pool.Release(acc)
 			h.Pool.ReportFailure(acc, 0, err.Error(), skey, model)
 			lastStatus, lastBody = http.StatusBadGateway, err.Error()
-			h.logCall(acc, model, 0, time.Since(started), "sync 连接异常: "+err.Error())
+			h.logCall(acc, model, 0, time.Since(started), "sync 连接异常，换号重试: "+err.Error())
+			if h.transportRetryExhausted(attempt) {
+				break
+			}
+			h.busyBackoff(r.Context(), attempt)
 			continue
 		}
 		body := resp.BodyText()
@@ -426,7 +430,7 @@ func (h *Handler) chatOnce(w http.ResponseWriter, r *http.Request, req map[strin
 				lastStatus, lastBody = http.StatusBadGateway, modelMismatchJSON(model, served)
 				h.logCall(acc, model, http.StatusBadGateway, time.Since(started), "模型回落，丢弃并换号")
 				h.recordModelMismatch(r, "chat", acc, model, served, pts, started)
-				if global {
+				if global || attempt >= h.attemptLimit() {
 					break
 				}
 				continue
@@ -462,8 +466,11 @@ func (h *Handler) chatOnce(w http.ResponseWriter, r *http.Request, req map[strin
 		fault := pool.Classify(resp.Status, body)
 		h.Pool.ReportFailure(acc, resp.Status, body, skey, model)
 		h.logCall(acc, model, resp.Status, time.Since(started), "上游返回，换号重试")
-		if pool.FatalRequest(fault) {
+		if pool.FatalRequest(fault) || h.retryBudgetExhausted(attempt, fault) {
 			break
+		}
+		if pool.BusyFault(fault) {
+			h.busyBackoff(r.Context(), attempt)
 		}
 	}
 
@@ -588,8 +595,8 @@ func (h *Handler) collectStreamReady(ctx context.Context, req map[string]any, mo
 	// 502 会让 agent 侧（Codex/Claude Code）看不出该退避还是该换网关。
 	status := http.StatusBadGateway
 
-	for attempt := 0; attempt <= h.attemptLimit(); attempt++ {
-		acc, err := h.Pool.Acquire(tried, model, skey)
+	for attempt := 0; attempt <= h.maxAttempts(); attempt++ {
+		acc, err := h.acquireWithGrace(ctx, tried, model, skey)
 		if err != nil {
 			if len(tried) == 0 {
 				return nil, http.StatusServiceUnavailable, err
@@ -604,14 +611,25 @@ func (h *Handler) collectStreamReady(ctx context.Context, req map[string]any, mo
 			h.Pool.Release(acc)
 			h.Pool.ReportFailure(acc, 0, err.Error(), skey, model)
 			lastErr = err
+			if h.transportRetryExhausted(attempt) {
+				break
+			}
+			h.busyBackoff(ctx, attempt)
 			continue
 		}
 		if resp.Status != http.StatusOK {
 			body := resp.BodyText()
 			h.Pool.Release(acc)
 			status = resp.Status
+			fault := pool.Classify(resp.Status, body)
 			h.Pool.ReportFailure(acc, resp.Status, body, skey, model)
 			lastErr = fmt.Errorf("上游 HTTP %d: %s", resp.Status, truncate(body, 200))
+			if pool.FatalRequest(fault) || h.retryBudgetExhausted(attempt, fault) {
+				break
+			}
+			if pool.BusyFault(fault) {
+				h.busyBackoff(ctx, attempt)
+			}
 			continue
 		}
 
@@ -624,6 +642,10 @@ func (h *Handler) collectStreamReady(ctx context.Context, req map[string]any, mo
 			h.Pool.Release(acc)
 			status = http.StatusBadGateway
 			lastErr = pk.err
+			if h.transportRetryExhausted(attempt) {
+				break
+			}
+			h.busyBackoff(ctx, attempt)
 			continue
 		}
 		served := pk.model
@@ -633,7 +655,7 @@ func (h *Handler) collectStreamReady(ctx context.Context, req map[string]any, mo
 			h.Pool.Release(acc)
 			status = http.StatusBadGateway
 			lastErr = &modelMismatchError{requested: model, served: served}
-			if global {
+			if global || attempt >= h.attemptLimit() {
 				break
 			}
 			continue
@@ -694,8 +716,8 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 	var served string
 	var mismatch bool
 
-	for attempt := 0; attempt <= h.attemptLimit(); attempt++ {
-		acc, err := h.Pool.Acquire(tried, model, skey)
+	for attempt := 0; attempt <= h.maxAttempts(); attempt++ {
+		acc, err := h.acquireWithGrace(r.Context(), tried, model, skey)
 		if err != nil {
 			if len(tried) == 0 {
 				h.fail(w, r, "chat", model, nil, http.StatusServiceUnavailable, err.Error(), started)
@@ -710,6 +732,10 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 			h.Pool.Release(acc)
 			h.Pool.ReportFailure(acc, 0, err.Error(), skey, model)
 			lastStatus, lastBody = http.StatusBadGateway, err.Error()
+			if h.transportRetryExhausted(attempt) {
+				break
+			}
+			h.busyBackoff(r.Context(), attempt)
 			continue
 		}
 		if resp.Status == http.StatusOK {
@@ -723,6 +749,10 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 				h.Pool.Release(acc)
 				h.Pool.ReportFailure(acc, 0, pk.err.Error(), skey, model)
 				lastStatus, lastBody = http.StatusBadGateway, pk.err.Error()
+				if h.transportRetryExhausted(attempt) {
+					break
+				}
+				h.busyBackoff(r.Context(), attempt)
 				continue
 			}
 			mm, global := h.modelGuard(acc, model, pk.model, "chat", skey)
@@ -732,7 +762,7 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 				lastStatus, lastBody = http.StatusBadGateway, modelMismatchJSON(model, pk.model)
 				h.logCall(acc, model, http.StatusBadGateway, time.Since(started), "模型回落，丢弃并换号")
 				h.recordModelMismatch(r, "chat", acc, model, pk.model, 0, started)
-				if global {
+				if global || attempt >= h.attemptLimit() {
 					break
 				}
 				continue
@@ -744,9 +774,13 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 		body := resp.BodyText()
 		h.Pool.Release(acc)
 		lastStatus, lastBody = resp.Status, body
+		fault := pool.Classify(resp.Status, body)
 		h.Pool.ReportFailure(acc, resp.Status, body, skey, model)
-		if pool.FatalRequest(pool.Classify(resp.Status, body)) {
+		if pool.FatalRequest(fault) || h.retryBudgetExhausted(attempt, fault) {
 			break
+		}
+		if pool.BusyFault(fault) {
+			h.busyBackoff(r.Context(), attempt)
 		}
 	}
 
@@ -905,8 +939,8 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 	var mismatch bool
 	var lastStatus int
 	var lastBody string
-	for attempt := 0; attempt <= h.attemptLimit(); attempt++ {
-		a, err := h.Pool.Acquire(tried, model, skey)
+	for attempt := 0; attempt <= h.maxAttempts(); attempt++ {
+		a, err := h.acquireWithGrace(r.Context(), tried, model, skey)
 		if err != nil {
 			if len(tried) == 0 {
 				h.fail(w, r, "responses", model, nil, http.StatusServiceUnavailable, err.Error(), started)
@@ -921,6 +955,10 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 			h.Pool.Release(a)
 			h.Pool.ReportFailure(a, 0, err.Error(), skey, model)
 			lastStatus, lastBody = http.StatusBadGateway, err.Error()
+			if h.transportRetryExhausted(attempt) {
+				break
+			}
+			h.busyBackoff(r.Context(), attempt)
 			continue
 		}
 		if rs.Status == http.StatusOK {
@@ -931,6 +969,10 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 				h.Pool.Release(a)
 				h.Pool.ReportFailure(a, 0, pk.err.Error(), skey, model)
 				lastStatus, lastBody = http.StatusBadGateway, pk.err.Error()
+				if h.transportRetryExhausted(attempt) {
+					break
+				}
+				h.busyBackoff(r.Context(), attempt)
 				continue
 			}
 			mm, global := h.modelGuard(a, model, pk.model, "responses", skey)
@@ -940,7 +982,7 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 				lastStatus, lastBody = http.StatusBadGateway, modelMismatchJSON(model, pk.model)
 				h.logCall(a, model, http.StatusBadGateway, time.Since(started), "模型回落，丢弃并换号")
 				h.recordModelMismatch(r, "responses", a, model, pk.model, 0, started)
-				if global {
+				if global || attempt >= h.attemptLimit() {
 					break
 				}
 				continue
@@ -952,9 +994,13 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 		body := rs.BodyText()
 		h.Pool.Release(a)
 		lastStatus, lastBody = rs.Status, body
+		fault := pool.Classify(rs.Status, body)
 		h.Pool.ReportFailure(a, rs.Status, body, skey, model)
-		if pool.FatalRequest(pool.Classify(rs.Status, body)) {
+		if pool.FatalRequest(fault) || h.retryBudgetExhausted(attempt, fault) {
 			break
+		}
+		if pool.BusyFault(fault) {
+			h.busyBackoff(r.Context(), attempt)
 		}
 	}
 	if resp == nil {
@@ -1101,8 +1147,8 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 	var mismatch bool
 	var lastStatus int
 	var lastBody string
-	for attempt := 0; attempt <= h.attemptLimit(); attempt++ {
-		a, err := h.Pool.Acquire(tried, model, skey)
+	for attempt := 0; attempt <= h.maxAttempts(); attempt++ {
+		a, err := h.acquireWithGrace(r.Context(), tried, model, skey)
 		if err != nil {
 			if len(tried) == 0 {
 				h.noteFail(r, "messages", model, nil, http.StatusServiceUnavailable, err.Error(), started)
@@ -1118,6 +1164,10 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 			h.Pool.Release(a)
 			h.Pool.ReportFailure(a, 0, err.Error(), skey, model)
 			lastStatus, lastBody = http.StatusBadGateway, err.Error()
+			if h.transportRetryExhausted(attempt) {
+				break
+			}
+			h.busyBackoff(r.Context(), attempt)
 			continue
 		}
 		if rs.Status == http.StatusOK {
@@ -1128,6 +1178,10 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 				h.Pool.Release(a)
 				h.Pool.ReportFailure(a, 0, pk.err.Error(), skey, model)
 				lastStatus, lastBody = http.StatusBadGateway, pk.err.Error()
+				if h.transportRetryExhausted(attempt) {
+					break
+				}
+				h.busyBackoff(r.Context(), attempt)
 				continue
 			}
 			mm, global := h.modelGuard(a, model, pk.model, "messages", skey)
@@ -1137,7 +1191,7 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 				lastStatus, lastBody = http.StatusBadGateway, modelMismatchMessage(model, pk.model)
 				h.logCall(a, model, http.StatusBadGateway, time.Since(started), "模型回落，丢弃并换号")
 				h.recordModelMismatch(r, "messages", a, model, pk.model, 0, started)
-				if global {
+				if global || attempt >= h.attemptLimit() {
 					break
 				}
 				continue
@@ -1149,9 +1203,13 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 		body := rs.BodyText()
 		h.Pool.Release(a)
 		lastStatus, lastBody = rs.Status, body
+		fault := pool.Classify(rs.Status, body)
 		h.Pool.ReportFailure(a, rs.Status, body, skey, model)
-		if pool.FatalRequest(pool.Classify(rs.Status, body)) {
+		if pool.FatalRequest(fault) || h.retryBudgetExhausted(attempt, fault) {
 			break
+		}
+		if pool.BusyFault(fault) {
+			h.busyBackoff(r.Context(), attempt)
 		}
 	}
 	if resp == nil {
@@ -1248,8 +1306,8 @@ func (h *Handler) passthrough(suffix, kind string) http.HandlerFunc {
 		var lastAcc *pool.Account
 		var lastStatus int
 		var lastBody string
-		for attempt := 0; attempt <= h.attemptLimit(); attempt++ {
-			acc, err := h.Pool.Acquire(tried, model, "")
+		for attempt := 0; attempt <= h.maxAttempts(); attempt++ {
+			acc, err := h.acquireWithGrace(r.Context(), tried, model, "")
 			if err != nil {
 				if len(tried) == 0 {
 					h.fail(w, r, kind, model, nil, http.StatusServiceUnavailable, err.Error(), started)
@@ -1264,6 +1322,10 @@ func (h *Handler) passthrough(suffix, kind string) http.HandlerFunc {
 				h.Pool.Release(acc)
 				h.Pool.ReportFailure(acc, 0, err.Error(), "", model)
 				lastStatus, lastBody = http.StatusBadGateway, err.Error()
+				if h.transportRetryExhausted(attempt) {
+					break
+				}
+				h.busyBackoff(r.Context(), attempt)
 				continue
 			}
 			out := resp.BodyText()
@@ -1284,7 +1346,7 @@ func (h *Handler) passthrough(suffix, kind string) http.HandlerFunc {
 					lastStatus, lastBody = http.StatusBadGateway, modelMismatchJSON(model, served)
 					h.logCall(acc, model, http.StatusBadGateway, time.Since(started), "模型回落，丢弃并换号")
 					h.recordModelMismatch(r, kind, acc, model, served, pts, started)
-					if global {
+					if global || attempt >= h.attemptLimit() {
 						break
 					}
 					continue
@@ -1310,9 +1372,13 @@ func (h *Handler) passthrough(suffix, kind string) http.HandlerFunc {
 				return
 			}
 			lastStatus, lastBody = resp.Status, out
+			fault := pool.Classify(resp.Status, out)
 			h.Pool.ReportFailure(acc, resp.Status, out, "", model)
-			if pool.FatalRequest(pool.Classify(resp.Status, out)) {
+			if pool.FatalRequest(fault) || h.retryBudgetExhausted(attempt, fault) {
 				break
+			}
+			if pool.BusyFault(fault) {
+				h.busyBackoff(r.Context(), attempt)
 			}
 		}
 		if lastStatus == 0 {
