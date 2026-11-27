@@ -48,6 +48,15 @@
   "max_retries": 2,
   "_max_retries": "换号重试次数（额度耗尽/限流/登录态失效时换下一个账号）",
 
+  "busy_retries": 6,
+  "_busy_retries": "上游繁忙 / 5xx / 429 时额外允许的换号次数（叠加在 max_retries 上）：这类失败通常几百毫秒就返回，多试几个号能避开上游抖动，而不是两个号失败就中断请求",
+  "busy_retry_delay_ms": 250,
+  "_busy_retry_delay_ms": "上游类错误换号前的短退避（毫秒，带 ±50% 抖动）；0 = 不等待",
+  "busy_cooldown_seconds": 3,
+  "_busy_cooldown_seconds": "上游全局繁忙（如 429「模型服务当前繁忙」）时给该账号的极短冷却。这类错误与账号无关，旧实现按 600s 软冷却会把号池快速冻干、随后全线 503",
+  "model_unavailable_cooldown_seconds": 90,
+  "_model_unavailable_cooldown_seconds": "上游「该模型服务暂时不可用 / no_provider_error」时的模型级冷却（只锁该模型，不罚账号）",
+
   "keepalive_min_tokens": 1500,
   "_keepalive_min_tokens": "非流式且 max_tokens ≥ 此值时，内部转流式取数再聚合（绕开上游 ~60s 的 504）",
 

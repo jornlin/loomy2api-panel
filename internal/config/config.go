@@ -101,6 +101,16 @@ type Config struct {
 	StripPrefix   bool   `json:"strip_model_prefix"`
 	TimeoutSecond int    `json:"timeout_seconds"`
 	MaxRetries    int    `json:"max_retries"`
+	// BusyRetries 上游繁忙 / 5xx / 429 时，在 max_retries 之外额外允许的换号次数。
+	// 这类失败通常几百毫秒就返回，多试几个号代价很小，却能避开大片「上游抖动」。
+	BusyRetries int `json:"busy_retries"`
+	// BusyRetryDelayMS 上游类错误换号前的短退避（毫秒，带 ±50% 抖动）。
+	BusyRetryDelayMS int `json:"busy_retry_delay_ms"`
+	// BusyCooldownSeconds 上游全局繁忙（如 429「模型服务当前繁忙」）时给该账号的
+	// 极短冷却：只为避免并发请求立刻再撞同一个号，不做分钟级账号惩罚。
+	BusyCooldownSeconds int `json:"busy_cooldown_seconds"`
+	// ModelUnavailableCooldownSeconds 上游「该模型服务暂时不可用」时的模型级冷却。
+	ModelUnavailableCooldownSeconds int `json:"model_unavailable_cooldown_seconds"`
 	// 非流式且 max_tokens ≥ 该值时，内部改走流式再聚合：上游对长时间无响应的
 	// 非流式请求约 60s 就回 504，流式同模型能跑几分钟。
 	KeepaliveMinTokens int `json:"keepalive_min_tokens"`
@@ -213,6 +223,11 @@ func Defaults() *Config {
 		TimeoutSecond: 3600,
 		MaxRetries:    2,
 
+		BusyRetries:                     6,
+		BusyRetryDelayMS:                250,
+		BusyCooldownSeconds:             3,
+		ModelUnavailableCooldownSeconds: 90,
+
 		KeepaliveMinTokens: 1500,
 
 		CooldownSeconds:     300,
@@ -321,25 +336,28 @@ func mergeJSON(cfg *Config, raw map[string]any) error {
 }
 
 var envMap = map[string]string{
-	"LOOMY_LISTEN":          "listen",
-	"LOOMY_API_KEYS":        "api_keys",
-	"LOOMY_AUTH_DIR":        "auth_dir",
-	"LOOMY_STATE_FILE":      "state_file",
-	"LOOMY_UPSTREAM":        "upstream",
-	"LOOMY_ACCOUNT_BASE":    "account_base",
-	"LOOMY_AK_ID":           "access_key_id",
-	"LOOMY_AK_SECRET":       "access_key_secret",
-	"LOOMY_LOOMY_VERSION":   "loomy_version",
-	"LOOMY_PROXY":           "proxy",
-	"LOOMY_DEFAULT_MODEL":   "default_model",
-	"LOOMY_STRATEGY":        "strategy",
-	"LOOMY_PICK_TOP_N":      "pick_top_n",
-	"LOOMY_MAX_INFLIGHT":    "max_inflight_per_account",
-	"LOOMY_STICKY_TTL":      "sticky_ttl_seconds",
-	"LOOMY_BALANCE_FLOOR":   "balance_floor",
-	"LOOMY_LOG_REQUESTS":    "log_requests",
-	"LOOMY_TIMEOUT_SECONDS": "timeout_seconds",
-	"LOOMY_PANEL_OFF":       "", // 占位：不接受
+	"LOOMY_LISTEN":              "listen",
+	"LOOMY_API_KEYS":            "api_keys",
+	"LOOMY_AUTH_DIR":            "auth_dir",
+	"LOOMY_STATE_FILE":          "state_file",
+	"LOOMY_UPSTREAM":            "upstream",
+	"LOOMY_ACCOUNT_BASE":        "account_base",
+	"LOOMY_AK_ID":               "access_key_id",
+	"LOOMY_AK_SECRET":           "access_key_secret",
+	"LOOMY_LOOMY_VERSION":       "loomy_version",
+	"LOOMY_PROXY":               "proxy",
+	"LOOMY_DEFAULT_MODEL":       "default_model",
+	"LOOMY_STRATEGY":            "strategy",
+	"LOOMY_PICK_TOP_N":          "pick_top_n",
+	"LOOMY_MAX_INFLIGHT":        "max_inflight_per_account",
+	"LOOMY_STICKY_TTL":          "sticky_ttl_seconds",
+	"LOOMY_BALANCE_FLOOR":       "balance_floor",
+	"LOOMY_LOG_REQUESTS":        "log_requests",
+	"LOOMY_TIMEOUT_SECONDS":     "timeout_seconds",
+	"LOOMY_BUSY_RETRIES":        "busy_retries",
+	"LOOMY_BUSY_RETRY_DELAY_MS": "busy_retry_delay_ms",
+	"LOOMY_BUSY_COOLDOWN":       "busy_cooldown_seconds",
+	"LOOMY_PANEL_OFF":           "", // 占位：不接受
 }
 
 func (c *Config) applyEnv() {
@@ -424,6 +442,24 @@ func (c *Config) normalize() {
 	}
 	if c.MaxRetries < 0 {
 		c.MaxRetries = 0
+	}
+	if c.BusyRetries < 0 {
+		c.BusyRetries = 0
+	}
+	if c.BusyRetries > 20 {
+		c.BusyRetries = 20
+	}
+	if c.BusyRetryDelayMS < 0 {
+		c.BusyRetryDelayMS = 0
+	}
+	if c.BusyRetryDelayMS > 5000 {
+		c.BusyRetryDelayMS = 5000
+	}
+	if c.BusyCooldownSeconds < 0 {
+		c.BusyCooldownSeconds = 0
+	}
+	if c.ModelUnavailableCooldownSeconds < 0 {
+		c.ModelUnavailableCooldownSeconds = 0
 	}
 	if c.TimeoutSecond <= 0 {
 		c.TimeoutSecond = 3600

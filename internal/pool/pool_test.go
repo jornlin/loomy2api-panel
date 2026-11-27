@@ -764,6 +764,58 @@ func TestClassifyServerAndClient(t *testing.T) {
 	}
 }
 
+// TestClassifyUpstreamBusy 上游全局繁忙必须与账号级限流分开。
+//
+// 回归：实测 429「模型服务当前繁忙」被当成账号软冷却（600s 起），几十个并发
+// 就会把 247 个号逐个冻住，随后 6300+ 次请求直接 503「没有可用账号」。
+func TestClassifyUpstreamBusy(t *testing.T) {
+	body := `{"error":{"message":"模型服务当前繁忙，请稍候","type":"rate_limit_error","code":429}}`
+	if got := Classify(429, body); got != FaultUpstreamBusy {
+		t.Errorf("上游繁忙应为 FaultUpstreamBusy，实际 %v", got)
+	}
+	if AccountFault(FaultUpstreamBusy) {
+		t.Error("上游繁忙不是账号问题，不能按账号故障处置")
+	}
+	if !BusyFault(FaultUpstreamBusy) {
+		t.Error("上游繁忙应该允许换号/退避重试")
+	}
+	if FatalRequest(FaultUpstreamBusy) {
+		t.Error("上游繁忙不该终止重试")
+	}
+	// 账号级频控仍走 FaultRateLimit。
+	if got := Classify(429, `{"error":"too many requests"}`); got != FaultRateLimit {
+		t.Errorf("账号级频控应保持 FaultRateLimit，实际 %v", got)
+	}
+}
+
+// TestClassifyModelUnavailable 上游该模型无可用 provider → 模型级短冷却。
+func TestClassifyModelUnavailable(t *testing.T) {
+	body := `{"error":{"message":"该模型服务暂时不可用，请切换其他模型试试","type":"no_provider_error","code":503}}`
+	if got := Classify(503, body); got != FaultModelUnavailable {
+		t.Errorf("模型暂不可用应为 FaultModelUnavailable，实际 %v", got)
+	}
+	if !BusyFault(FaultModelUnavailable) {
+		t.Error("模型暂不可用应该允许换号重试")
+	}
+}
+
+// TestUpstreamBusyShortCooldown 上游繁忙只做极短冷却，不冻 600s。
+func TestUpstreamBusyShortCooldown(t *testing.T) {
+	p := New("")
+	p.SetOptions(Options{BusyCool: 3, SoftRateBase: 600, SoftRateMax: 7200, CooldownFallback: 300, BreakerThreshold: 5, BreakerBase: 60, BreakerMax: 1800})
+	a := newTestAccount("a", 1000, true)
+	p.Add(a)
+	body := `{"error":{"message":"模型服务当前繁忙，请稍候","type":"rate_limit_error","code":429}}`
+	p.ReportFailure(a, 429, body, "", "m")
+	left := p.cooldownLeft(a)
+	if left > 10 {
+		t.Errorf("上游繁忙冷却 %v 秒，期望 ≤10（旧实现 600s 会冻干号池）", left)
+	}
+	if a.InBreaker() {
+		t.Error("上游繁忙不应累计熔断")
+	}
+}
+
 // TestNextDailyResetInFuture 硬冷却截止时间必须在未来。
 func TestNextDailyResetInFuture(t *testing.T) {
 	got := NextDailyReset()
