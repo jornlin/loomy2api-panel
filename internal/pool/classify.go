@@ -55,6 +55,12 @@ var (
 	// 上游某个模型暂无可用 provider。实测报文：
 	//   {"error":{"message":"该模型服务暂时不可用，请切换其他模型试试","type":"no_provider_error",...}}
 	reModelUnavailable = regexp.MustCompile(`(?i)(no_provider_error|该模型服务暂时不可用|模型服务暂时不可用|no available provider)`)
+
+	// 「模型级 404」必须带明确的模型语义。裸的 `404 page not found` 是**路由不存在**
+	// （实测：POST /v1/embeddings 时上游返回它），若也记进模型失效台账，一个打错
+	// 端点的请求就会把正在用的对话模型拉黑 30 天 —— 2026-11-27 实测 GLM-5.3-Flash
+	// 就这样被误标成「已下架」，之后所有请求 404。
+	reModelGone = regexp.MustCompile(`(?i)(该模型暂未开放|该模型不存在|该模型已下架|模型暂未开放|模型不存在|模型已下架|no such model|model[^,;]{0,24}(not found|unavailable|decommission|deprecated))`)
 )
 
 // Classify 判定一次失败的错误类别。判定优先级：
@@ -118,7 +124,13 @@ func Classify(status int, body string) Fault {
 
 	switch {
 	case status == 404:
-		return FaultNotFound
+		// 只有「模型暂未开放」这类带模型语义的 404 才算模型失效；
+		// 路由不存在的裸 404（`404 page not found`）是客户端打错端点，
+		// 不能记进模型失效台账，也不能换号重试。
+		if reModelGone.MatchString(body) {
+			return FaultNotFound
+		}
+		return FaultClient
 	case status >= 500:
 		return FaultServer
 	case status >= 400:

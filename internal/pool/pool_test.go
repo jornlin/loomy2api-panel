@@ -816,6 +816,31 @@ func TestUpstreamBusyShortCooldown(t *testing.T) {
 	}
 }
 
+// TestNonModel404DoesNotMarkDead 裸 404 是端点不存在，不能把模型拉黑。
+//
+// 回归 2026-11-27 实测：POST /v1/embeddings 时上游回 `404 page not found`，
+// 旧实现按 FaultNotFound 把请求里的 GLM-5.3-Flash 记进失效台账 30 天，
+// 之后所有该模型的对话请求都在网关本地 404。
+func TestNonModel404DoesNotMarkDead(t *testing.T) {
+	p := New("")
+	a := newTestAccount("a", 1000, true)
+	p.Add(a)
+
+	if got := Classify(404, "404 page not found"); got != FaultClient {
+		t.Errorf("裸 404 应为 FaultClient，实际 %v", got)
+	}
+	p.ReportFailure(a, 404, "404 page not found", "", "GLM-5.3-Flash")
+	if p.ModelDead("GLM-5.3-Flash") {
+		t.Error("路由 404 不应把模型记成失效（会拉黑 30 天）")
+	}
+
+	// 模型级 404（「该模型暂未开放」）仍必须记账。
+	p.ReportFailure(a, 404, `{"error":{"message":"该模型暂未开放，请切换其他模型"}}`, "", "gone-model")
+	if !p.ModelDead("gone-model") {
+		t.Error("模型级 404 应进失效台账")
+	}
+}
+
 // TestNextDailyResetInFuture 硬冷却截止时间必须在未来。
 func TestNextDailyResetInFuture(t *testing.T) {
 	got := NextDailyReset()
