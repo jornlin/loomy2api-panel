@@ -91,6 +91,33 @@
   "dead_model_ttl_days": 30,
   "_dead_model_ttl_days": "上游回 404「该模型暂未开放」时把该模型记多久（天）：期间 /v1/models 不列它、请求直接 404；0 = 用内置默认 30 天",
 
+  "strict_model_match": true,
+  "_strict_model_match": "回包 model 必须与请求 model 一致；不一致（上游静默换成 spark 等）就丢弃响应、换号重试，全部回落时返回 502。与 strict_model_check 互补：后者拦目录里没有的模型名，前者拦「名字对了但执行时被替换」",
+
+  "model_mismatch_cooldown_seconds": 600,
+  "_model_mismatch_cooldown_seconds": "某账号对某模型回落后，该账号在这个模型上的冷却时长（秒）。只锁「该号 × 该模型」，不罚整号；0 = 不冷却",
+
+  "model_mismatch_retries": 0,
+  "_model_mismatch_retries": "额外换号重试次数，叠加在 max_retries 上（模型回落时通常要多换几个号）；0 = 只用 max_retries",
+
+  "model_mismatch_block_after": 3,
+  "_model_mismatch_block_after": "同一「账号 × 模型」累计回落达到多少次后改成长时间封禁；只封该模型，0 = 关闭",
+
+  "model_mismatch_block_seconds": 86400,
+  "_model_mismatch_block_seconds": "长时间封禁时长（秒），默认 24 小时；全局回落时不封号",
+
+  "model_aliases": [],
+  "_model_aliases": "模型别名表，形如 [\"官方id=上游简写id\"]。归一化后视为同一模型，避免把同一模型的不同写法误判成回落。内置已含 1017 的两种写法",
+
+  "auto_pause_low_quality": false,
+  "_auto_pause_low_quality": "账号回落率达到阈值后自动暂停选号（保留签到 / 刷额度）。默认关闭：先看面板「模型回落」列确认是账号问题再开",
+
+  "quality_fallback_min": 5,
+  "_quality_fallback_min": "判定低质量账号的最少回落次数（样本太小时不判）",
+
+  "quality_fallback_rate": 0.3,
+  "_quality_fallback_rate": "判定低质量账号的回落率（0~1）",
+
   "sticky_ttl_seconds": 1800,
   "_sticky_ttl_seconds": "会话粘性 TTL；0 = 关闭",
 
