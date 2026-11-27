@@ -4,6 +4,7 @@ package pool
 import (
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -31,6 +32,14 @@ func round2(v float64) float64 {
 	return float64(int64(v*100+0.5)) / 100
 }
 
+// mismatchRate 回落率（0~1），三次小数；没有核对样本时返回 0。
+func mismatchRate(mismatches, checks int64) float64 {
+	if checks <= 0 {
+		return 0
+	}
+	return round2(float64(mismatches) / float64(checks))
+}
+
 func clip(s string, n int) string {
 	if len(s) <= n {
 		return s
@@ -39,6 +48,23 @@ func clip(s string, n int) string {
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
+
+// modelCoolKey 模型冷却/质量计数的键：去 imodel/ 前缀、统一小写。
+// 否则同一模型用 imodel/xxx 与 xxx 两种写法会各算各的冷却，换个前缀就绕过了。
+func modelCoolKey(model string) string {
+	m := strings.ToLower(strings.TrimSpace(model))
+	m = strings.TrimPrefix(m, "imodel/")
+	return m
+}
+
+// int64MapFrom 把落盘的 {"model": count} 读成 map[string]int64。
+func int64MapFrom(m map[string]any) map[string]int64 {
+	out := make(map[string]int64, len(m))
+	for k, v := range m {
+		out[k] = int64Of(v)
+	}
+	return out
+}
 
 func strOf(vals ...any) string {
 	for _, v := range vals {

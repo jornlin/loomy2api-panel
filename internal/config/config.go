@@ -150,6 +150,35 @@ type Config struct {
 	// DeadModelTTLDays 上游回 404「模型暂未开放」时，把该模型记多久（天）。
 	// 期间 /v1/models 不列它、请求直接 404、不打上游；0 = 用内置默认 30 天。
 	DeadModelTTLDays int `json:"dead_model_ttl_days"`
+	// StrictModelMatch 回包 model 必须与请求 model 一致，否则丢弃该响应并换号重试。
+	//
+	// 与 StrictModelCheck 互补：后者拦「目录里没有的模型名」，前者拦「名字对了、
+	// 但上游在执行时静默换成别的模型」——Loomy 对部分账号/模型会返回 200，却在
+	// 回包里把 model 换成 spark-x2.6（实测 qwen3.8-flash → spark-x2.6-low）。
+	// 这种替换不报错、按被替换模型扣分，客户端拿到的是低质量答案。
+	// 默认开启：宁可 502 让调用方重试，也不静默交付错模型的结果。
+	StrictModelMatch bool `json:"strict_model_match"`
+	// ModelMismatchCooldownSeconds 某账号对某模型发生一次回落后，该账号在这个
+	// 模型上的冷却时长（秒）。只锁模型、不锁账号，换模型仍可用。0 = 不冷却。
+	ModelMismatchCooldownSeconds int `json:"model_mismatch_cooldown_seconds"`
+	// ModelMismatchRetries 额外换号重试次数（叠加在 max_retries 上）。
+	// 模型回落时往往要换几个号才碰到没有回落的账号；0 = 只用 max_retries。
+	ModelMismatchRetries int `json:"model_mismatch_retries"`
+	// ModelMismatchBlockAfter 同一「账号 × 模型」累计回落达到多少次后改成长时间
+	// 封禁（只封该模型）；0 = 关闭。短期冷却到期后又回落的情况靠它兜住。
+	ModelMismatchBlockAfter int `json:"model_mismatch_block_after"`
+	// ModelMismatchBlockSeconds 长时间封禁时长（秒），默认 24h。
+	ModelMismatchBlockSeconds int `json:"model_mismatch_block_seconds"`
+	// ModelAliases 模型别名表，形如 ["a=b"]：归一化后视为同一模型的 id 对。
+	// 内置已含 1017 的两种写法；只在确认两者是同一模型时添加。
+	ModelAliases []string `json:"model_aliases"`
+	// AutoPauseLowQuality 某个账号的模型回落率达到阈值后自动「暂停选号」
+	// （保留签到/刷新额度）。默认关闭：先观察面板统计，确认是账号问题再开。
+	AutoPauseLowQuality bool `json:"auto_pause_low_quality"`
+	// QualityFallbackMin 判定低质量账号的最少回落次数（样本太小时不判）。
+	QualityFallbackMin int `json:"quality_fallback_min"`
+	// QualityFallbackRate 判定低质量账号的回落率（0~1）。
+	QualityFallbackRate float64 `json:"quality_fallback_rate"`
 	// UsageMaxEntries 台账内存保留条数：**它同时决定了用量页能看到的时长上限**
 	// （面板只按内存汇总）。每条约 400B，实测繁忙部署单日 4 万+ 请求 —— 2 万条
 	// 只覆盖几小时，「今天 / 近 7 天」会被静默截断成同一小段。默认 5 万条
@@ -194,25 +223,34 @@ func Defaults() *Config {
 		BreakerBaseSeconds:  60,
 		BreakerMaxSeconds:   1800,
 
-		Strategy:             "weighted",
-		PickTopN:             5,
-		StickyTTLSeconds:     1800,
-		StickyMaxEntries:     2000,
-		SessionNoteDays:      14, // = 客户端申请的登录态时长，超过它就该留意补号节奏
-		QuotaRefreshMinutes:  30,
-		NewAccountInviteCode: "",
-		SessionProbeSeconds:  120,
-		SessionDropHits:      3,
-		BalanceFloor:         0,
-		PreferDaily:          true,
-		DailyTailPoints:      100,
-		StrictModelCheck:     true,
-		DeadModelTTLDays:     30,
-		UsageMaxEntries:      50000,
-		LogRequests:          true,
-		SendClientInfo:       true,
-		IdentityMode:         "per_account",
-		SessionsFromClient:   true,
+		Strategy:                     "weighted",
+		PickTopN:                     5,
+		StickyTTLSeconds:             1800,
+		StickyMaxEntries:             2000,
+		SessionNoteDays:              14, // = 客户端申请的登录态时长，超过它就该留意补号节奏
+		QuotaRefreshMinutes:          30,
+		NewAccountInviteCode:         "",
+		SessionProbeSeconds:          120,
+		SessionDropHits:              3,
+		BalanceFloor:                 0,
+		PreferDaily:                  true,
+		DailyTailPoints:              100,
+		StrictModelCheck:             true,
+		DeadModelTTLDays:             30,
+		StrictModelMatch:             true,
+		ModelMismatchCooldownSeconds: 600,
+		ModelMismatchRetries:         0,
+		ModelMismatchBlockAfter:      3,
+		ModelMismatchBlockSeconds:    24 * 3600,
+		ModelAliases:                 nil,
+		AutoPauseLowQuality:          false,
+		QualityFallbackMin:           5,
+		QualityFallbackRate:          0.3,
+		UsageMaxEntries:              50000,
+		LogRequests:                  true,
+		SendClientInfo:               true,
+		IdentityMode:                 "per_account",
+		SessionsFromClient:           true,
 	}
 }
 
@@ -399,6 +437,24 @@ func (c *Config) normalize() {
 	if c.DefaultModel == "" {
 		c.DefaultModel = "imodel/deepseek-v4-flash-0731"
 	}
+	if c.ModelMismatchCooldownSeconds < 0 {
+		c.ModelMismatchCooldownSeconds = 0
+	}
+	if c.ModelMismatchRetries < 0 {
+		c.ModelMismatchRetries = 0
+	}
+	if c.ModelMismatchBlockAfter < 0 {
+		c.ModelMismatchBlockAfter = 0
+	}
+	if c.ModelMismatchBlockSeconds <= 0 {
+		c.ModelMismatchBlockSeconds = 24 * 3600
+	}
+	if c.QualityFallbackMin <= 0 {
+		c.QualityFallbackMin = 5
+	}
+	if c.QualityFallbackRate <= 0 || c.QualityFallbackRate > 1 {
+		c.QualityFallbackRate = 0.3
+	}
 }
 
 // AccessKey 返回生效的账号服务 access key（空则用客户端内置常量）。
@@ -501,7 +557,9 @@ func (c *Config) Save(patch map[string]any) ([]string, error) {
 }
 
 // restartKeys 改动后需要重启进程才生效的装配期字段。
-var restartKeys = []string{"listen", "auth_dir", "state_file", "upstream", "account_base", "log_dir"}
+var restartKeys = []string{"listen", "auth_dir", "state_file", "upstream", "account_base", "log_dir",
+	// 别名表在 server.New 时构建，运行中改不会生效。
+	"model_aliases"}
 
 // Public 返回给面板展示的配置（密钥脱敏，绝不回显明文）。
 func (c *Config) Public() map[string]any {

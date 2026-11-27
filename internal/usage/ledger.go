@@ -39,6 +39,14 @@ type Record struct {
 	// 眼里一次什么都没做的回合，单看任一数都判不出来。内存与落盘共用本结构。
 	ToolsDeclared int `json:"tools_declared,omitempty"`
 	ToolCalls     int `json:"tool_calls,omitempty"`
+
+	// 模型一致性：ServedModel 是上游回包里的实际模型；ModelMismatch 表示它与
+	// 请求模型不一致（strict_model_match=false 时仍会放行，但会留下这条证据）。
+	ServedModel   string `json:"served_model,omitempty"`
+	ModelMismatch bool   `json:"model_mismatch,omitempty"`
+	// WastedPoints 被丢弃的回落响应里上游已经扣掉的积分（只在响应带 usage 的
+	// 非流式路径可读；流式早断通常还没产生 usage，记 0）。
+	WastedPoints int64 `json:"wasted_points,omitempty"`
 }
 
 // Ledger 请求台账。
@@ -187,6 +195,10 @@ type Window struct {
 	Points     int64 `json:"points"`
 
 	AvgLatencyMs int64 `json:"avg_latency_ms"`
+	// ModelMismatch 窗口内「回包模型 ≠ 请求模型」的请求数。
+	ModelMismatch int `json:"model_mismatch"`
+	// WastedPoints 被丢弃的回落响应已扣掉的积分。
+	WastedPoints int64 `json:"wasted_points"`
 
 	ByModel   map[string]*Bucket `json:"by_model"`
 	ByAccount map[string]*Bucket `json:"by_account"`
@@ -205,6 +217,10 @@ type Bucket struct {
 	// 「最近成功」直接用它，不必再单独扫一遍台账。
 	Last   int64 `json:"last"`
 	LastOK int64 `json:"last_ok"`
+	// ModelMismatch 该分组内模型回落的次数。
+	ModelMismatch int `json:"model_mismatch"`
+	// WastedPoints 该分组被丢弃回落响应已扣掉的积分。
+	WastedPoints int64 `json:"wasted_points"`
 }
 
 // Summary 按多个窗口汇总。
@@ -259,6 +275,10 @@ func aggregate(records []Record, from, to int64) *Window {
 		w.Reasoning += r.Reasoning
 		w.Points += r.Points
 		latencySum += r.LatencyMs
+		if r.ModelMismatch {
+			w.ModelMismatch++
+			w.WastedPoints += r.WastedPoints
+		}
 
 		bump := func(m map[string]*Bucket, key string) {
 			if key == "" {
@@ -279,6 +299,10 @@ func aggregate(records []Record, from, to int64) *Window {
 			b.Completion += r.Completion
 			b.Points += r.Points
 			b.AvgLatencyMs += r.LatencyMs
+			if r.ModelMismatch {
+				b.ModelMismatch++
+				b.WastedPoints += r.WastedPoints
+			}
 			if r.Time > b.Last {
 				b.Last = r.Time
 			}
@@ -360,7 +384,7 @@ func (f RecordFilter) Match(r Record) bool {
 	}
 	if f.Keyword != "" {
 		hay := strings.ToLower(strings.Join([]string{
-			r.Model, r.Account, r.RequestID, r.ClientIP, r.UserAgent, r.Error,
+			r.Model, r.ServedModel, r.Account, r.RequestID, r.ClientIP, r.UserAgent, r.Error,
 			fmt.Sprintf("%d", r.Status),
 		}, " "))
 		for _, word := range strings.Fields(strings.ToLower(f.Keyword)) {
