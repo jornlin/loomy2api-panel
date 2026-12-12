@@ -1,6 +1,45 @@
 package config
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// TestIdentityKeysRequireRestart 身份头与 loomy_version 在 main 装配时写入上游客户端，
+// 面板保存后必须报「需重启」，否则会显示已保存但实际不生效。
+func TestIdentityKeysRequireRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, patch := range []map[string]any{
+		{"loomy_version": "2.0.1"},
+		{"x_loomy_client": "loomy-desktop/2.0.1"},
+		{"x_loomy_kernel": "pi/1.4.0"},
+		{"x_loomy_device_id": "loomy-desktop"},
+	} {
+		restart, err := cfg.Save(patch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for key := range patch {
+			found := false
+			for _, k := range restart {
+				if k == key {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("%s 改动应列入需重启字段，实际 %v", key, restart)
+			}
+		}
+	}
+}
 
 // TestClientIdentityDefaults 默认值对齐 2.0.0 客户端；另两个身份头默认不发送。
 func TestClientIdentityDefaults(t *testing.T) {

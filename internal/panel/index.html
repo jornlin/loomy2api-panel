@@ -926,7 +926,7 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
     <section class="view" id="view-models" hidden>
       <div class="box">
         <header>
-          <h3>模型能力 <span class="hint">实时查询上游 /models；倍率与档位以上游返回为准</span></h3>
+          <h3>模型能力 <span class="hint">实时查询上游 /desktop/models（2.0，失败回退 /models）；倍率与档位以上游返回为准</span></h3>
           <span class="grow"></span>
           <span class="note" id="mdNote">实时查询上游</span>
           <button class="xs" id="btnModels">重新获取</button>
@@ -1218,8 +1218,8 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
             <div class="grid2">
               <label class="fld"><span class="lb">上游模型网关</span><input name="upstream" placeholder="https://loomyad.xunfei.cn/api/v1"><span class="hint">[重启]</span></label>
               <label class="fld"><span class="lb">讯飞账号服务</span><input name="account_base" placeholder="https://account.xfinfr.com"><span class="hint">[重启]</span></label>
-              <label class="fld"><span class="lb">账号 AppID</span><input name="account_appid" placeholder="GM3LOOMY"><span class="hint">[重启]</span></label>
-              <label class="fld"><span class="lb">Loomy 版本号</span><input name="loomy_version" placeholder="0.9.38"><span class="hint">上游只检查存在性</span></label>
+              <label class="fld"><span class="lb">账号 AppID</span><input name="account_appid" placeholder="GM3LOOMY"><span class="hint">[重启] 账号服务请求信封</span></label>
+              <label class="fld"><span class="lb">Loomy 版本号</span><input name="loomy_version" placeholder="2.0.0"><span class="hint">[重启] 上游只检查存在性；2.0.0 客户端已不发此头</span></label>
               <label class="fld"><span class="lb">access_key_id</span><input name="access_key_id" placeholder="留空 = 内置常量"><span class="hint">[重启] 账号服务签名</span></label>
               <label class="fld"><span class="lb">access_key_secret</span><input name="access_key_secret" type="password" placeholder="留空 = 不修改"><span class="hint">[重启] 读取不回显</span></label>
               <label class="fld"><span class="lb">全局出口代理</span><input name="proxy" placeholder="http://127.0.0.1:7890"><span class="hint">[重启] 账号级 proxy 优先</span></label>

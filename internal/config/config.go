@@ -629,6 +629,9 @@ func (c *Config) Save(patch map[string]any) ([]string, error) {
 
 // restartKeys 改动后需要重启进程才生效的装配期字段。
 var restartKeys = []string{"listen", "auth_dir", "state_file", "upstream", "account_base", "log_dir",
+	// 上游客户端在 main 里只装配一次（loomy_version 与 2.0.0 身份头都在装配期写入），
+	// 面板改这些必须重启，否则会显示「已保存」但实际不生效。
+	"loomy_version", "x_loomy_client", "x_loomy_kernel", "x_loomy_device_id",
 	// 别名表在 server.New 时构建，运行中改不会生效。
 	"model_aliases"}
 
