@@ -8,14 +8,16 @@ services:
     container_name: loomy2api-panel
     restart: unless-stopped
     ports:
-      # 默认只绑本机；要对外暴露时改成 "17890:17890"，并务必先设置 api_keys
-      - "127.0.0.1:17890:17890"
+      # 绑定地址由 .env 的 LOOMY_BIND 决定：默认 0.0.0.0（局域网暴露）。
+      # 只在本机使用时改成 127.0.0.1；无论哪种，都必须先设置 API 密钥。
+      - "${LOOMY_BIND:-0.0.0.0}:17890:17890"
     environment:
+      LOOMY_HOST: "0.0.0.0"
       TZ: Asia/Shanghai
       # 面板密码（也可写进 config.json 的 panel_password）
-      # LOOMY_PANEL_PASSWORD: "换成你的密码"
+      LOOMY_PANEL_PASSWORD: ${LOOMY_PANEL_PASSWORD:?未设置 LOOMY_PANEL_PASSWORD，请复制 .env.example 为 .env}
       # 网关密钥，逗号分隔
-      # LOOMY_API_KEYS: "sk-loomy-xxx"
+      LOOMY_API_KEYS: ${LOOMY_API_KEYS:?未设置 LOOMY_API_KEYS，请复制 .env.example 为 .env}
     volumes:
       # config.json / auths / data（状态与台账）全部落在这个卷里
       - ./data:/data
