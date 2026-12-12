@@ -17,11 +17,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 )
 
-// 上游默认端点（逆向自 Loomy 桌面客户端 0.9.38，见 docs/PROTOCOL.md）。
+// 上游默认端点（对齐 Loomy 桌面客户端 2.0.0，见 docs/PROTOCOL.md 与
+// docs/CLIENT-2.0-MIGRATION.md）。
 const (
 	DefaultModelBase   = "https://loomyad.xunfei.cn/api/v1"
 	DefaultAccountBase = "https://account.xfinfr.com"
@@ -31,14 +33,29 @@ const (
 	DefaultAccessKeyID     = "2thryby66wxi53sk"
 	DefaultAccessKeySecret = "zsak6eadrbawz683wf5r3m2snrwj868r"
 
-	// 客户端只校验该头「存在」。
-	DefaultLoomyVersion = "0.9.38"
+	// DefaultLoomyVersion 发给上游的 loomy-version 头。
+	//
+	// 2.0.0 客户端已不再发送该头，但网关仍然接受（2026-12-12 探针：旧新两种
+	// 契约访问 points/records、models、chat/completions 均为 200）。保留是为了
+	// 让旧部署继续工作；默认值跟随当前客户端版本，避免自报过时版本。
+	DefaultLoomyVersion = "2.0.0"
+
+	// DefaultClientIdentity 2.0.0 新增的 X-Loomy-Client 头值，形如
+	// 「loomy-desktop/<版本>」。2.0.0 在每次核心请求上都会带上它。
+	DefaultClientIdentity = "loomy-desktop/" + DefaultLoomyVersion
 
 	// 登录态有效期：客户端明确申请 14 天，且没有 refresh token。
 	SessionExpireSeconds = 14 * 24 * 3600
 
 	DefaultListen = ":17890"
 )
+
+// DeviceIDPattern 是 2.0.0 客户端对 X-Loomy-Device-ID 的校验口径。
+var DeviceIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,63}$`)
+
+// IdentityValuePattern 是与客户端 VERSION 正则等价的宽松标识校验：
+// 形如 loomy-desktop/2.0.0、pi/1.4.0。设备 ID 另用 DeviceIDPattern 的严格口径。
+var IdentityValuePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~/-]{0,127}$`)
 
 // 默认模型目录（上游 /models 失败时的兜底）。
 var fallbackModels = []Model{
@@ -95,7 +112,11 @@ type Config struct {
 	AccessKeyID  string `json:"access_key_id"`
 	AccessKeySec string `json:"access_key_secret"`
 	LoomyVersion string `json:"loomy_version"`
-	Proxy        string `json:"proxy"`
+	// 2.0.0 客户端的身份头。为空表示不发送，行为与 1.x 完全一致。
+	ClientIdentity string `json:"x_loomy_client"`    // X-Loomy-Client，如 loomy-desktop/2.0.0
+	KernelIdentity string `json:"x_loomy_kernel"`    // X-Loomy-Kernel，如 pi/1.4.0
+	DeviceIdentity string `json:"x_loomy_device_id"` // X-Loomy-Device-ID
+	Proxy          string `json:"proxy"`
 
 	DefaultModel  string `json:"default_model"`
 	StripPrefix   bool   `json:"strip_model_prefix"`
@@ -213,10 +234,11 @@ func Defaults() *Config {
 		StateFile: "./data/state.json",
 		LogDir:    "./logs",
 
-		Upstream:     DefaultModelBase,
-		AccountBase:  DefaultAccountBase,
-		AccountAppID: DefaultAccountApp,
-		LoomyVersion: DefaultLoomyVersion,
+		Upstream:       DefaultModelBase,
+		AccountBase:    DefaultAccountBase,
+		AccountAppID:   DefaultAccountApp,
+		LoomyVersion:   DefaultLoomyVersion,
+		ClientIdentity: DefaultClientIdentity,
 
 		DefaultModel:  "imodel/deepseek-v4-flash-0731",
 		StripPrefix:   true,
@@ -345,6 +367,9 @@ var envMap = map[string]string{
 	"LOOMY_AK_ID":               "access_key_id",
 	"LOOMY_AK_SECRET":           "access_key_secret",
 	"LOOMY_LOOMY_VERSION":       "loomy_version",
+	"LOOMY_CLIENT_IDENTITY":     "x_loomy_client",
+	"LOOMY_KERNEL_IDENTITY":     "x_loomy_kernel",
+	"LOOMY_DEVICE_IDENTITY":     "x_loomy_device_id",
 	"LOOMY_PROXY":               "proxy",
 	"LOOMY_DEFAULT_MODEL":       "default_model",
 	"LOOMY_STRATEGY":            "strategy",
@@ -427,6 +452,16 @@ func (c *Config) normalize() {
 	}
 	if c.LoomyVersion == "" {
 		c.LoomyVersion = DefaultLoomyVersion
+	}
+	// 2.0.0 身份头：非法值一律清空（不发送），宁可少报也不发一个服务端不认的值。
+	if c.ClientIdentity != "" && !IdentityValuePattern.MatchString(c.ClientIdentity) {
+		c.ClientIdentity = ""
+	}
+	if c.KernelIdentity != "" && !IdentityValuePattern.MatchString(c.KernelIdentity) {
+		c.KernelIdentity = ""
+	}
+	if c.DeviceIdentity != "" && !DeviceIDPattern.MatchString(c.DeviceIdentity) {
+		c.DeviceIdentity = ""
 	}
 	if c.AuthDir == "" {
 		c.AuthDir = "./auths"

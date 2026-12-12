@@ -3,7 +3,10 @@
 // 上游是 OpenAI 兼容的，但它对请求头有硬要求：
 //   - Authorization 与 token 都要带（客户端用 useSessionAuth，网关两者都收）；
 //   - traceparent 缺失会让上游挂死到超时（客户端源码里实测的结论）；
-//   - loomy-version 只做存在性检查。
+//   - loomy-version 只做存在性检查（2.0.0 客户端已不再发送，网关仍接受）。
+//
+// 2.0.0 客户端新增的身份头（X-Loomy-Client / X-Loomy-Kernel / X-Loomy-Device-ID）
+// 均为可选：为空即不发送，行为与 1.x 一致。见 docs/CLIENT-2.0-MIGRATION.md。
 package upstream
 
 import (
@@ -12,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"regexp"
@@ -43,11 +47,21 @@ type Client struct {
 	Proxy   string
 	Timeout time.Duration
 
+	// 2.0.0 身份头，空表示不发送。
+	ClientIdentity string
+	KernelIdentity string
+	DeviceIdentity string
+
 	HTTP *http.Client
 }
 
 // NewClient 构造客户端。
 func NewClient(base, version, proxy string, timeout time.Duration) *Client {
+	return NewClientWithIdentity(base, version, proxy, timeout, "", "", "")
+}
+
+// NewClientWithIdentity 构造带 2.0.0 身份头的客户端；任一项为空即不发送对应头。
+func NewClientWithIdentity(base, version, proxy string, timeout time.Duration, client, kernel, device string) *Client {
 	transport := &http.Transport{
 		DialContext: (&net.Dialer{
 			Timeout:   30 * time.Second,
@@ -61,10 +75,13 @@ func NewClient(base, version, proxy string, timeout time.Duration) *Client {
 		ForceAttemptHTTP2:     true,
 	}
 	return &Client{
-		BaseURL: strings.TrimRight(base, "/"),
-		Version: version,
-		Proxy:   proxy,
-		Timeout: timeout,
+		BaseURL:        strings.TrimRight(base, "/"),
+		Version:        version,
+		Proxy:          proxy,
+		Timeout:        timeout,
+		ClientIdentity: strings.TrimSpace(client),
+		KernelIdentity: strings.TrimSpace(kernel),
+		DeviceIdentity: strings.TrimSpace(device),
 		HTTP: &http.Client{
 			Transport: transport,
 			// 总时长不设上限：长思考 / 长输出不能被掐断。
@@ -84,6 +101,16 @@ func (c *Client) Headers(session string, extra map[string]string) http.Header {
 	h.Set("traceparent", "00-"+account.RandomHex(16)+"-"+account.RandomHex(8)+"-01")
 	if c.Version != "" {
 		h.Set("loomy-version", c.Version)
+	}
+	// 2.0.0 身份头：只在配置了值时发送，空值等于 1.x 行为。
+	if c.ClientIdentity != "" {
+		h.Set("X-Loomy-Client", c.ClientIdentity)
+	}
+	if c.KernelIdentity != "" {
+		h.Set("X-Loomy-Kernel", c.KernelIdentity)
+	}
+	if c.DeviceIdentity != "" {
+		h.Set("X-Loomy-Device-ID", c.DeviceIdentity)
 	}
 	for k, v := range extra {
 		if v != "" {
@@ -242,17 +269,36 @@ func (c *Client) PostJSON(ctx context.Context, suffix, session string, payload a
 // ------------------------------------------------------------------ 端点
 
 // Models 拉取模型目录。
+//
+// 2.0.0 桌面客户端改用 GET /desktop/models（见 docs/CLIENT-2.0-MIGRATION.md），
+// 旧 /models 仍然在线（2026-12-12 探针两者均为 200）。这里先打新端点，非 200
+// 或结构不符时回退旧端点，保证任一上游版本下都能拿到目录。
 func (c *Client) Models(ctx context.Context, session string) ([]config.Model, error) {
-	resp, err := c.Do(ctx, http.MethodGet, "models", session, nil, nil)
+	out, status, ok := c.modelsFrom(ctx, "desktop/models", session)
+	if ok {
+		log.Printf("[models] 来源 /desktop/models（2.0.0）")
+		return out, nil
+	}
+	oldOut, oldStatus, oldOK := c.modelsFrom(ctx, "models", session)
+	if oldOK {
+		log.Printf("[models] /desktop/models 不可用（HTTP %d），回退 /models", status)
+		return oldOut, nil
+	}
+	return nil, fmt.Errorf("/desktop/models HTTP %d；/models HTTP %d", status, oldStatus)
+}
+
+// modelsFrom 请求单个模型目录端点；返回 ok=false 表示应回退。
+func (c *Client) modelsFrom(ctx context.Context, suffix, session string) ([]config.Model, int, bool) {
+	resp, err := c.Do(ctx, http.MethodGet, suffix, session, nil, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, false
 	}
 	obj, err := resp.JSON()
 	if err != nil {
-		return nil, err
+		return nil, resp.Status, false
 	}
 	if resp.Status != 200 {
-		return nil, fmt.Errorf("/models HTTP %d", resp.Status)
+		return nil, resp.Status, false
 	}
 	list, _ := obj["data"].([]any)
 	if list == nil {
@@ -301,7 +347,8 @@ func (c *Client) Models(ctx context.Context, session string) ([]config.Model, er
 			out = append(out, model)
 		}
 	}
-	return out, nil
+	// 两个端点都回 {"object":"list","data":[...]}；目录为空视为响应不符，触发回退。
+	return out, resp.Status, len(out) > 0
 }
 
 // Quota 额度快照。字段全部来自上游真实响应，不做本地推算：

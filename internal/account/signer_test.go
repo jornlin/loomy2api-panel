@@ -9,6 +9,34 @@ import (
 	"testing"
 )
 
+// TestSignerGolden2 2.0.0 客户端算法金标准。
+//
+// 向量由 Loomy 2.0.0 客户端原函数 accountHeaders()（Resources/app/src/adapters/
+// auth/caccount-transport.js）在固定 Date/Nonce 下实算得到：算法在 0.9.38→2.0.0
+// 之间未变，本用例把它钉死，防止后续改动悄悄偏离。
+func TestSignerGolden2(t *testing.T) {
+	body := `{"base":{"appid":"GM3LOOMY"}}`
+	date := "Sat, 12 Dec 2026 00:00:00 GMT"
+	nonce := "00000000-0000-4000-8000-000000000000"
+
+	if got := ContentMD5(body); got != "ZXFsDbtKIeoeelrBB+sO7g==" {
+		t.Fatalf("Content-MD5 = %q", got)
+	}
+	sts := StringToSign("POST", "/login/account/getPuKey", nil, body, "application/json", date, nonce, nil)
+	wantSTS := "POST\n/login/account/getPuKey\n\nZXFsDbtKIeoeelrBB+sO7g==\napplication/json\n" + date + "\n" + nonce + "\n\n"
+	if sts != wantSTS {
+		t.Fatalf("stringToSign 与 2.0.0 客户端不一致\n得到 %q\n期望 %q", sts, wantSTS)
+	}
+	if got := Sign("zsak6eadrbawz683wf5r3m2snrwj868r", "POST", "/login/account/getPuKey", nil, body, "application/json", date, nonce, nil); got != "fnuluKoVdIgUatpRCXIBxEguh8c=" {
+		t.Fatalf("签名 = %q，与 2.0.0 客户端不一致", got)
+	}
+
+	// 逐段转义口径：空格 → %20，!'()* → 大写 hex。
+	if got := EscapePath("/a b/c!d"); got != "/a%20b/c%21d" {
+		t.Fatalf("EscapePath = %q", got)
+	}
+}
+
 // TestStringToSignShape 待签名串必须是固定 9 行（末两行空也不能省）。
 func TestStringToSignShape(t *testing.T) {
 	sts := StringToSign("POST", "/login/account/getPuKey", nil, "", "application/json",

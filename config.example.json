@@ -30,8 +30,14 @@
   "access_key_secret": "",
   "_access_key_secret": "账号服务签名密钥；空 = 用客户端内置常量",
 
-  "loomy_version": "0.9.38",
-  "_loomy_version": "发送给上游的 loomy-version 头（上游只检查存在性）",
+  "loomy_version": "2.0.0",
+  "_loomy_version": "发送给上游的 loomy-version 头（上游只检查存在性；2.0.0 客户端已不发，保留兼容）",
+  "x_loomy_client": "loomy-desktop/2.0.0",
+  "_x_loomy_client": "[重启] 2.0.0 身份头 X-Loomy-Client；空 = 不发（等同 1.x 行为）",
+  "x_loomy_kernel": "",
+  "_x_loomy_kernel": "[重启] X-Loomy-Kernel，官方客户端形如 pi/1.4.0；空 = 不发",
+  "x_loomy_device_id": "",
+  "_x_loomy_device_id": "[重启] X-Loomy-Device-ID，格式 ^[A-Za-z0-9][A-Za-z0-9._~-]{0,63}$；空 = 不发",
 
   "proxy": "",
   "_proxy": "全局出口代理，如 http://127.0.0.1:7890；账号级 proxy 可覆盖",

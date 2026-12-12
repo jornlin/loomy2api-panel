@@ -442,7 +442,8 @@ func TestProbe404DoesNotBlacklistModel(t *testing.T) {
 // TestProbeRejectsImageModel 图像生成模型不能走对话测活。
 func TestProbeRejectsImageModel(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/models" {
+		// 2.0.0 起目录首选 /desktop/models，失败才回退 /models。
+		if strings.HasSuffix(r.URL.Path, "/models") {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"data":[{"id":"Hy-Image-3.5-preview","name":"Hy image","type":"image","protocol":"openai_chat"}]}`))
 			return

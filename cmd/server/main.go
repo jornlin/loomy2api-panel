@@ -74,7 +74,8 @@ func main() {
 
 	// ---- 上游与账号服务客户端 ----
 	upTimeout := time.Duration(cfg.TimeoutSecond) * time.Second
-	up := upstream.NewClient(cfg.Upstream, cfg.LoomyVersion, cfg.Proxy, upTimeout)
+	up := upstream.NewClientWithIdentity(cfg.Upstream, cfg.LoomyVersion, cfg.Proxy, upTimeout,
+		cfg.ClientIdentity, cfg.KernelIdentity, cfg.DeviceIdentity)
 
 	akID, akSecret := cfg.AccessKey()
 	accClient := account.NewClient(cfg.AccountBase, cfg.AccountAppID, akID, akSecret, cfg.Proxy)

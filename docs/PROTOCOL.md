@@ -1,8 +1,14 @@
 # 逆向协议参考（Loomy / 讯飞）
 
 本文档描述本项目所依赖的上游协议形态，供互操作与学习使用。
-内容来自对官方 Loomy 桌面客户端（Electron `0.9.38`）行为的观察与公开参考实现，
+内容来自对官方 Loomy 桌面客户端（Electron，**基准版本 `2.0.0`**）行为的观察与公开参考实现，
 **与讯飞无任何关联**。
+
+> 版本基准历史：`0.9.38`（2026-10 逆向）→ `2.0.0`（2026-12-12 核验）。
+> 从 0.9.38 到 2.0.0 的逐字段比对、差异清单与迁移决策见
+> [`CLIENT-2.0-MIGRATION.md`](./CLIENT-2.0-MIGRATION.md)。概要：账号签名、请求信封、
+> 鉴权头、归属头、积分端点全部**未变**；2.0.0 去掉了 `loomy-version` 请求头、
+> 新增三个可选身份头，模型目录新增 `GET /desktop/models`。
 
 > 本仓库只描述**协议结构**（端点、鉴权形状、请求/响应字段）。
 > 客户端内置的签名常量在 `internal/config` 里作为可覆盖的默认值存在，
@@ -14,7 +20,7 @@
 
 | 组件 | Base URL | 用途 |
 |---|---|---|
-| 模型网关 | `https://loomyad.xunfei.cn/api/v1` | OpenAI 兼容模型访问（`/chat/completions`、`/models`、`/embeddings`、`/images/generations`、`/search/tencent`、`/points/records`） |
+| 模型网关 | `https://loomyad.xunfei.cn/api/v1` | OpenAI 兼容模型访问（`/chat/completions`、`/desktop/models`（2.0，首选）、`/models`（旧，回退）、`/embeddings`、`/images/generations`、`/search/tencent`、`/points/records`） |
 | 账号服务 | `https://account.xfinfr.com` | 登录、签发 session、用户信息 |
 | 交易服务 | `https://trade.xfinfr.com` | 支付（本项目不用） |
 | Nexus 网关 | `wss://dispatch-nexus.xfinfr.com/ws/loomy` | 远控长连（本项目不用） |
@@ -28,7 +34,7 @@
 Authorization: Bearer <session>
 token: <session>                      # 双写，上游两种拼写都接受
 traceparent: 00-<32 hex>-<16 hex>-01  # 必需；缺失会让上游挂死到超时
-loomy-version: 0.9.38                 # 仅做存在性检查
+loomy-version: 2.0.0                  # 仅做存在性检查；2.0.0 客户端已不发此头
 Content-Type: application/json
 ```
 
@@ -40,6 +46,22 @@ Content-Type: application/json
   网关两种拼写都认，所以本项目两个都发。
 - **`traceparent` 不能省**：实测缺失时请求会挂到超时而不是快速报错，
   这是最容易踩的坑。本项目每个请求都重新生成。
+
+### 2.1 2.0.0 身份头（2026-12-12 客户端源码核对，实测旧新契约均 200）
+
+2.0.0 客户端不再发送 `loomy-version`，改为声明“我是谁”：
+
+| 头 | 客户端行为 | 本项目默认 | 配置项 |
+|---|---|---|---|
+| `X-Loomy-Client` | 每个核心请求都带 `loomy-desktop/<版本>` | `loomy-desktop/2.0.0` | `x_loomy_client` / `LOOMY_CLIENT_IDENTITY` |
+| `X-Loomy-Kernel` | 仅官方模型代理带，值形如 `pi/1.4.0` | 空（不发） | `x_loomy_kernel` / `LOOMY_KERNEL_IDENTITY` |
+| `X-Loomy-Device-ID` | 绑定设备时带，`^[A-Za-z0-9][A-Za-z0-9._~-]{0,63}$` | 空（不发） | `x_loomy_device_id` / `LOOMY_DEVICE_IDENTITY` |
+| `X-Loomy-Device-Token` `X-Loomy-Risk-Authorized` | 设备证据缓存命中时随执行请求带；缺失**不阻塞** | 不发送 | — |
+| `X-Loomy-Billing-Idempotency-Key` | 仅 `kb.audio` / `kb.vision` 计费接口 | 不发送 | — |
+
+客户端在转发给非官方服务商时会剥离 `X-Loomy-Client` / `X-Loomy-Kernel`，
+以及 `x-loomy-device-token`、`x-loomy-risk-authorized`、`x-loomy-operation-key`。
+本项目只在直接打官方网关的请求上发送这些头，且任一项为空即不发，行为与 1.x 一致。
 
 ### 登录态生命周期
 
@@ -148,7 +170,15 @@ body: { model, messages, temperature, max_tokens, stream,
   `points_consumed`（本次扣的积分）、`prompt_tokens_details.cached_tokens`。
 - 流式：标准 OpenAI SSE（`data: {...}`），末尾 `data: [DONE]`。
 
-### 5.2.1 模型目录（`GET /models`，2026-10-21 抓包核对）
+### 5.2.1 模型目录（`GET /desktop/models` 首选，`GET /models` 回退）
+
+2.0.0 客户端改用 `GET /desktop/models`（`NativeOfficialModelClient`）；旧 `/models`
+仍在线（2026-12-12 探针两者均 200，字段同源）。本项目先打新端点，非 200 或目录为空
+时回退旧端点。两者都返回 `{"object":"list","data":[...]}`；新端点额外给出
+`reasoning_efforts` 与 `default_reasoning_effort`，顶层另有
+`reasoning_enabled`、`reasoning_catalog_version`。
+
+以下结构沿用 2026-10-21 抓包核对（`GET /models`）：
 
 真实响应结构（13 个模型实测）：
 
@@ -333,13 +363,15 @@ POST {base}/onboarding/tasks/complete   body {"key":"..."} → data{alreadyCompl
   改这些不会降低风控判定，反而更显眼。
 - 真正决定风险画像的是网络出口；本项目提供全局 `proxy` 与账号级 `proxy`。
 - 请求归属头（`ChatId` / `MsgId` / `TurnId`）影响积分记账口径，建议透传。
+- 2.0.0 新增的身份头（`X-Loomy-Client` 等）只是自报版本，换值不等于换设备；
+  设备级风控仍看设备证据（`X-Loomy-Device-Token`）与网络出口。
 
 ## 7. 已知局限
 
 - 没有 refresh token → 登录态到期只能重登，因此需要保存手机号 + 密码。
 - `/v1/messages` 是本地翻译层（上游只有 OpenAI 形态），工具调用与思考链已覆盖，
   但 Anthropic 的一些细节（如 `cache_control` 断点）无法传递到上游。
-- 模型目录以 `/models` 为准；上游不可用时回落到内置表（`internal/config`）。
+- 模型目录以 `/desktop/models` 为准，失败回退 `/models`；两者都不可用时回落到内置表（`internal/config`）。
 
 ---
 
