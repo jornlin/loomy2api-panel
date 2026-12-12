@@ -1628,7 +1628,7 @@ const CFG_MAP = {
   pick_top_n: 'pick_top_n', max_inflight_per_account: 'max_inflight_per_account',
   balance_floor: 'balance_floor',
   sticky_ttl_seconds: 'sticky_ttl_seconds', sticky_max_entries: 'sticky_max_entries',
-  sessions_from_client: 'sessions_from_client', identity_mode: 'identity_mode',
+  // identity_mode / sessions_from_client / log_client_info 已失效，不再出现在表单。
   quota_refresh_minutes: 'quota_refresh_minutes',
   session_renew_before_days: 'session_renew_before_days',
   session_probe_seconds: 'session_probe_seconds', session_drop_hits: 'session_drop_hits',
@@ -1651,9 +1651,10 @@ const CFG_MAP = {
   upstream: 'upstream', account_base: 'account_base', account_appid: 'account_appid',
   access_key_id: 'access_key_id', access_key_secret: 'access_key_secret',
   loomy_version: 'loomy_version', proxy: 'proxy',
+  x_loomy_client: 'x_loomy_client', x_loomy_kernel: 'x_loomy_kernel', x_loomy_device_id: 'x_loomy_device_id',
   auth_dir: 'auth_dir', state_file: 'state_file', log_dir: 'log_dir',
   strip_model_prefix: 'strip_model_prefix',
-  log_requests: 'log_requests', log_client_info: 'log_client_info',
+  log_requests: 'log_requests',
 };
 const NUM_FIELDS = ['pick_top_n', 'max_inflight_per_account', 'balance_floor', 'sticky_ttl_seconds',
   'sticky_max_entries', 'quota_refresh_minutes', 'session_renew_before_days',

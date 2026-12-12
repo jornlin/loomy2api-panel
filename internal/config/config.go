@@ -96,6 +96,10 @@ type Model struct {
 func (m Model) IsImage() bool { return strings.EqualFold(m.Type, "image") }
 
 // Config 全量配置。字段名即 config.json 的键名（独立结构体便于面板表单绑定）。
+//
+// 标了 `json:"-"` 的字段是**已失效的遗留项**：没有任何运行时代码读取它们，
+// 出现在旧 config.json 里只会误导使用者。它们不参与读写，加载时由
+// DeprecatedKeys 从文件里剥离（见 normalize）。
 type Config struct {
 	Listen  string   `json:"listen"`
 	APIKeys []string `json:"api_keys"` // 空 = 不鉴权；面板登录也用这把
@@ -216,11 +220,21 @@ type Config struct {
 	// （≈20MB，约一天多）；要看更长窗口就调大，代价是内存与每次汇总的扫描开销。
 	UsageMaxEntries    int    `json:"usage_max_entries"`
 	LogRequests        bool   `json:"log_requests"`
-	SendClientInfo     bool   `json:"log_client_info"`
-	IdentityMode       string `json:"identity_mode"`
-	SessionsFromClient bool   `json:"sessions_from_client"`
+	SendClientInfo     bool   `json:"-"` // 已失效：无运行时读取，见 DeprecatedKeys
+	IdentityMode       string `json:"-"` // 已失效：身份模式固定为每号一套（NewIdentity）
+	SessionsFromClient bool   `json:"-"` // 已失效：镜像客户端会话头从未实现
 
 	path string `json:"-"`
+}
+
+// DeprecatedKeys 已过期、不再生效的配置键（历史字段名）。
+//
+// 它们曾出现在 config.json 与面板表单里，但没有任何运行时代码读取。
+// 加载时从文件中剥离并在日志里提示一次，避免操作者以为改了它有效果。
+var DeprecatedKeys = []string{
+	"identity_mode",         // 身份模式固定为「每号一套设备身份」
+	"sessions_from_client",  // 镜像客户端会话头的能力从未实现
+	"log_client_info",       // 请求来源记录始终开启；无开关
 }
 
 // saveMu 配置文件的写盘互斥（包级：Save 会整体替换 Config，实例级锁无从复制）。
@@ -285,9 +299,6 @@ func Defaults() *Config {
 		QualityFallbackRate:          0.3,
 		UsageMaxEntries:              50000,
 		LogRequests:                  true,
-		SendClientInfo:               true,
-		IdentityMode:                 "per_account",
-		SessionsFromClient:           true,
 	}
 }
 
@@ -303,12 +314,13 @@ func Load(path string) (*Config, error) {
 	raw, err := os.ReadFile(abs)
 	switch {
 	case err == nil:
-		dec := json.NewDecoder(strings.NewReader(string(raw)))
-		dec.DisallowUnknownFields()
 		// 未知字段不该阻塞启动（用户可能手写了注释键），故先用宽松解码再合并。
 		var loose map[string]any
 		if jerr := json.Unmarshal(raw, &loose); jerr != nil {
 			return nil, fmt.Errorf("config %s 解析失败: %w", abs, jerr)
+		}
+		for _, k := range DeprecatedKeys {
+			delete(loose, k)
 		}
 		if jerr := mergeJSON(cfg, loose); jerr != nil {
 			return nil, fmt.Errorf("config %s 字段类型错误: %w", abs, jerr)
@@ -578,6 +590,10 @@ func (c *Config) Save(patch map[string]any) ([]string, error) {
 			continue
 		}
 		current[k] = v
+	}
+	// 失效键不落盘：旧版本面板可能整表回传，留着会一直误导。
+	for _, k := range DeprecatedKeys {
+		delete(current, k)
 	}
 	buf, err := json.MarshalIndent(current, "", "  ")
 	if err != nil {

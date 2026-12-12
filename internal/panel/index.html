@@ -200,6 +200,18 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
 .box > header select, .box > header input { width: auto; }
 .box > header h3 { white-space: nowrap; }
 .box .pad { padding: 17px; }
+/* 高级选项折叠块：外观与普通卡片一致，summary 充当块头。 */
+details.box > summary { display: flex; align-items: center; gap: 12px; padding: 12px 17px; cursor: pointer; list-style: none; user-select: none; }
+details.box > summary::-webkit-details-marker { display: none; }
+details.box > summary::before { content: '▸'; color: var(--ink-3); font-size: 11px; transition: transform .15s; }
+details.box[open] > summary::before { transform: rotate(90deg); }
+details.box[open] > summary { border-bottom: 1px solid var(--line-soft); }
+details.box > summary h3 { font-size: 13.5px; font-weight: 600; }
+details.box > summary .grow { flex: 1; }
+details.box > summary .hint { font-size: 11.5px; color: var(--ink-3); }
+/* 折叠块内的小分节标题。 */
+.box .pad h4.sub { font-size: 12px; font-weight: 600; color: var(--ink-3); margin: 4px 0 10px; letter-spacing: .02em; }
+.box .pad h4.sub:not(:first-child) { margin-top: 18px; padding-top: 14px; border-top: 1px dashed var(--line-soft); }
 
 /* ── 账号表（签名元素：健康色条 + 积分量条）───────────────────────── */
 .tbl-wrap { overflow-x: auto; }
@@ -1105,21 +1117,21 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
     <!-- 配置 -->
     <section class="view" id="view-config" hidden>
       <form id="cfgForm">
+        <!-- ① 服务与接入：接入网关必看，放最前 -->
         <div class="box">
-          <header><h3>服务</h3><span class="grow"></span><span class="note" id="cfgPath"></span></header>
+          <header><h3>服务与接入</h3><span class="grow"></span><span class="note" id="cfgPath"></span></header>
           <div class="pad">
             <div class="grid2">
-              <label class="fld"><span class="lb">监听地址</span>
-                <input name="listen" placeholder=":17890">
-                <span class="hint">[重启] 改动需重启进程</span></label>
               <label class="fld"><span class="lb">API 密钥</span>
                 <span class="row" style="gap:6px;align-items:center">
                   <input name="api_keys" id="cfgKey" type="password" autocomplete="off" placeholder="sk-…">
                   <button class="xs ghost" type="button" id="btnEye">显示</button>
                 </span>
-                <span class="hint">立即生效（含面板自身）；面板登录与 /v1/* 用同一把</span></label>
+                <span class="hint">立即生效；面板登录与 /v1/* 共用这一把</span></label>
+              <label class="fld"><span class="lb">监听地址</span>
+                <input name="listen" placeholder=":17890">
+                <span class="hint">[重启]</span></label>
             </div>
-            <div class="hr"></div>
             <div class="grid3">
               <label class="fld"><span class="lb">默认模型</span><input name="default_model" placeholder="imodel/deepseek-v4-flash-0731"></label>
               <label class="fld"><span class="lb">选号策略</span>
@@ -1129,117 +1141,117 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
                   <option value="balance">balance 余额优先</option>
                   <option value="lru">lru 最久未用</option>
                 </select></label>
-              <label class="fld"><span class="lb">加权候选短名单大小</span><input name="pick_top_n" type="number" min="1"></label>
-              <label class="fld"><span class="lb">单账号最大在途</span><input name="max_inflight_per_account" type="number" min="0"><span class="hint">0 = 不限</span></label>
               <label class="fld"><span class="lb">积分保底</span><input name="balance_floor" type="number" min="0"><span class="hint">可用 ≤ 此值不再接单；0 = 关闭</span></label>
-              <label class="fld"><span class="lb">身份模式</span>
-                <select name="identity_mode">
-                  <option value="per_account">per_account 每号一套设备身份</option>
-                  <option value="client">client 完全镜像客户端</option>
-                </select></label>
-            </div>
-            <div class="grid3">
-              <label class="fld"><span class="lb">会话粘性 TTL（秒）</span><input name="sticky_ttl_seconds" type="number" min="0"><span class="hint">0 = 关闭</span></label>
-              <label class="fld"><span class="lb">粘性表容量上限</span><input name="sticky_max_entries" type="number" min="1"></label>
-              <div class="switch"><span class="lb">镜像客户端会话头</span><input type="checkbox" name="sessions_from_client"></div>
             </div>
           </div>
         </div>
 
+        <!-- ② 账号池：日常调参主战场 -->
         <div class="box">
-          <header><h3>定时任务</h3></header>
+          <header><h3>账号池</h3></header>
           <div class="pad">
             <div class="grid3">
+              <label class="fld"><span class="lb">单账号最大在途</span><input name="max_inflight_per_account" type="number" min="0"><span class="hint">0 = 不限</span></label>
+              <label class="fld"><span class="lb">会话粘性 TTL（秒）</span><input name="sticky_ttl_seconds" type="number" min="0"><span class="hint">0 = 关闭</span></label>
               <label class="fld"><span class="lb">额度刷新间隔（分钟）</span>
                 <input name="quota_refresh_minutes" type="number" min="1">
-                <span class="hint">每次刷新顺带 first-login（幂等），跨日自动领新周期额度</span></label>
-              <label class="fld"><span class="lb">登录态役龄播报阈值（天）</span>
-                <input name="session_renew_before_days" type="number" min="0">
-                <span class="hint">役龄到点在日志播报一次（默认 14 = 客户端申请值；本地到期日是估计值，不作判据）</span></label>
-              <label class="fld"><span class="lb">新号默认邀请码</span>
-                <input name="new_account_invite_code" placeholder="留空 = 不做归因" autocomplete="off">
-                <span class="hint">加新号时用它做首登归因（奖励归新号自己 5000 分）；老号再调是幂等空操作</span></label>
+                <span class="hint">顺带 first-login（幂等），跨日自动领新周期额度</span></label>
+            </div>
+            <div class="grid3">
               <label class="fld"><span class="lb">赠送余额尾巴阈值（分）</span>
                 <input name="daily_tail_points" type="number" min="0">
-                <span class="hint">每日赠送余额低于此值就当作已用尽、不再选它（单笔消耗不可预知，留条尾巴免得溢出到永久积分）；0 = 关闭</span></label>
+                <span class="hint">低于此值当作已用尽、不再选它，免得溢出到永久积分；0 = 关闭</span></label>
               <label class="fld"><span class="lb">登录态复核窗口（秒）</span>
                 <input name="session_probe_seconds" type="number" min="1">
-                <span class="hint">上游回 401 后先出池这么久等复核；复核也 401 才判失效</span></label>
+                <span class="hint">上游 401 后先出池等复核；复核也 401 才判失效</span></label>
               <label class="fld"><span class="lb">登录态判死阈值（次）</span>
                 <input name="session_drop_hits" type="number" min="1">
-                <span class="hint">连续 N 次被上游 401 拒绝直接判失效（复核拿不到结论时的兜底）</span></label>
+                <span class="hint">连续 N 次 401 直接判失效（复核无结论时的兜底）</span></label>
+            </div>
+            <div class="grid2">
+              <label class="fld"><span class="lb">新号默认邀请码</span>
+                <input name="new_account_invite_code" placeholder="留空 = 不做归因" autocomplete="off">
+                <span class="hint">加新号时首登归因（新号自己得 5000 分）；老号再调是幂等空操作</span></label>
               <label class="fld"><span class="lb">长请求转流式阈值（token）</span>
                 <input name="keepalive_min_tokens" type="number" min="0">
-                <span class="hint">非流式且 max_tokens ≥ 此值时内部转流式取数；0 = 关闭</span></label>
+                <span class="hint">非流式且 max_tokens ≥ 此值时内部转流式；0 = 关闭</span></label>
             </div>
           </div>
         </div>
 
+        <!-- ③ 稳定性：模型一致性守卫 -->
         <div class="box">
-          <header><h3>账号池与流量治理</h3></header>
+          <header><h3>稳定性与模型一致性</h3></header>
           <div class="pad">
-            <div class="grid3">
-              <label class="fld"><span class="lb">软限流冷却基数（秒）</span><input name="soft_rate_base_seconds" type="number" min="0"><span class="hint">429 逐次加倍</span></label>
-              <label class="fld"><span class="lb">软冷却退避上限（秒）</span><input name="soft_rate_max_seconds" type="number" min="0"></label>
-              <label class="fld"><span class="lb">兜底冷却（秒）</span><input name="cooldown_seconds" type="number" min="0"><span class="hint">未分类错误</span></label>
-            </div>
-            <div class="grid3">
-              <label class="fld"><span class="lb">404 短冷却（秒）</span><input name="not_found_cooldown_seconds" type="number" min="0"></label>
-              <label class="fld"><span class="lb">连续失败熔断阈值</span><input name="breaker_threshold" type="number" min="1"></label>
-              <label class="fld"><span class="lb">熔断基础时长（秒）</span><input name="breaker_cooldown_seconds" type="number" min="1"></label>
-              <label class="fld"><span class="lb">熔断退避上限（秒）</span><input name="breaker_cooldown_max_seconds" type="number" min="1"></label>
-            </div>
-          </div>
-        </div>
-
-        <div class="box">
-          <header><h3>上游与高级</h3></header>
-          <div class="pad">
-            <div class="grid3">
-              <label class="fld"><span class="lb">短 RPC 超时（秒）</span><input name="timeout_seconds" type="number" min="1"><span class="hint">[重启] 聊天流不受限</span></label>
-              <label class="fld"><span class="lb">换号重试次数</span><input name="max_retries" type="number" min="0"></label>
-              <label class="fld"><span class="lb">台账保留条数</span><input name="usage_max_entries" type="number" min="100"></label>
+            <div class="grid2">
+              <div class="switch"><span class="lb">严格模型一致性：回包 model 与请求不一致就丢弃并换号</span><input type="checkbox" name="strict_model_match"></div>
+              <label class="fld"><span class="lb">换号重试次数 / 模型回落额外重试</span>
+                <div class="inline"><input name="max_retries" type="number" min="0"><input name="model_mismatch_retries" type="number" min="0"></div>
+                <span class="hint">回落重试叠加在换号重试上；0 = 不额外加</span></label>
             </div>
             <div class="grid3">
               <label class="fld"><span class="lb">模型回落冷却（秒）</span><input name="model_mismatch_cooldown_seconds" type="number" min="0"><span class="hint">只锁「该号 × 该模型」，不罚整号</span></label>
-              <label class="fld"><span class="lb">模型回落额外重试</span><input name="model_mismatch_retries" type="number" min="0"><span class="hint">叠加在「换号重试次数」上；0 = 不额外加</span></label>
-              <label class="fld"><span class="lb">低质量判定：最少回落 / 回落率</span>
-                <div class="inline"><input name="quality_fallback_min" type="number" min="1"><input name="quality_fallback_rate" type="number" min="0" max="1" step="0.05"></div>
-                <span class="hint">用于面板标红与自动暂停</span></label>
-            </div>
-            <div class="grid2">
               <label class="fld"><span class="lb">累计回落几次改长封禁</span><input name="model_mismatch_block_after" type="number" min="0"><span class="hint">只封「该号 × 该模型」；0 = 关闭，默认 3 次</span></label>
               <label class="fld"><span class="lb">长封禁时长（秒）</span><input name="model_mismatch_block_seconds" type="number" min="0"><span class="hint">默认 86400（24 小时）</span></label>
             </div>
-            <div class="grid2">
-              <div class="switch"><span class="lb">严格模型一致性：回包 model 与请求不一致就丢弃并换号</span><input type="checkbox" name="strict_model_match"></div>
+            <div class="grid3">
+              <label class="fld"><span class="lb">低质量判定：最少回落 / 回落率</span>
+                <div class="inline"><input name="quality_fallback_min" type="number" min="1"><input name="quality_fallback_rate" type="number" min="0" max="1" step="0.05"></div>
+                <span class="hint">用于面板标红与自动暂停</span></label>
               <div class="switch"><span class="lb">回落率达标后自动暂停选号（保留签到 / 刷额度）</span><input type="checkbox" name="auto_pause_low_quality"></div>
             </div>
+          </div>
+        </div>
+
+        <!-- ④ 冷热分层：高级选项默认折叠 -->
+        <details class="box adv" id="cfgAdvanced">
+          <summary><h3>高级选项</h3><span class="grow"></span><span class="hint">上游地址、身份头、冷却参数、存储——默认值即可用，仅排障时调整</span></summary>
+          <div class="pad">
+            <h4 class="sub">上游与身份</h4>
             <div class="grid2">
               <label class="fld"><span class="lb">上游模型网关</span><input name="upstream" placeholder="https://loomyad.xunfei.cn/api/v1"><span class="hint">[重启]</span></label>
               <label class="fld"><span class="lb">讯飞账号服务</span><input name="account_base" placeholder="https://account.xfinfr.com"><span class="hint">[重启]</span></label>
               <label class="fld"><span class="lb">账号 AppID</span><input name="account_appid" placeholder="GM3LOOMY"><span class="hint">[重启] 账号服务请求信封</span></label>
               <label class="fld"><span class="lb">Loomy 版本号</span><input name="loomy_version" placeholder="2.0.0"><span class="hint">[重启] 上游只检查存在性；2.0.0 客户端已不发此头</span></label>
-              <label class="fld"><span class="lb">access_key_id</span><input name="access_key_id" placeholder="留空 = 内置常量"><span class="hint">[重启] 账号服务签名</span></label>
+              <label class="fld"><span class="lb">X-Loomy-Client</span><input name="x_loomy_client" placeholder="loomy-desktop/2.0.0"><span class="hint">[重启] 2.0 身份头；留空 = 不发送</span></label>
+              <label class="fld"><span class="lb">X-Loomy-Kernel / X-Loomy-Device-ID</span>
+                <div class="inline"><input name="x_loomy_kernel" placeholder="如 pi/1.4.0"><input name="x_loomy_device_id" placeholder="设备 ID"></div>
+                <span class="hint">[重启] 留空 = 不发送；格式非法自动忽略</span></label>
+            </div>
+            <h4 class="sub">账号服务签名</h4>
+            <div class="grid2">
+              <label class="fld"><span class="lb">access_key_id</span><input name="access_key_id" placeholder="留空 = 内置常量"><span class="hint">[重启]</span></label>
               <label class="fld"><span class="lb">access_key_secret</span><input name="access_key_secret" type="password" placeholder="留空 = 不修改"><span class="hint">[重启] 读取不回显</span></label>
+            </div>
+            <h4 class="sub">冷却与熔断</h4>
+            <div class="grid3">
+              <label class="fld"><span class="lb">软限流冷却基数（秒）</span><input name="soft_rate_base_seconds" type="number" min="0"><span class="hint">429 逐次加倍</span></label>
+              <label class="fld"><span class="lb">软冷却退避上限（秒）</span><input name="soft_rate_max_seconds" type="number" min="0"></label>
+              <label class="fld"><span class="lb">兜底冷却（秒）</span><input name="cooldown_seconds" type="number" min="0"><span class="hint">未分类错误</span></label>
+              <label class="fld"><span class="lb">404 短冷却（秒）</span><input name="not_found_cooldown_seconds" type="number" min="0"></label>
+              <label class="fld"><span class="lb">连续失败熔断阈值</span><input name="breaker_threshold" type="number" min="1"></label>
+              <label class="fld"><span class="lb">熔断基础时长（秒）</span><input name="breaker_cooldown_seconds" type="number" min="1"></label>
+              <label class="fld"><span class="lb">熔断退避上限（秒）</span><input name="breaker_cooldown_max_seconds" type="number" min="1"></label>
+            </div>
+            <h4 class="sub">调度与存储</h4>
+            <div class="grid3">
+              <label class="fld"><span class="lb">加权候选短名单大小</span><input name="pick_top_n" type="number" min="1"></label>
+              <label class="fld"><span class="lb">粘性表容量上限</span><input name="sticky_max_entries" type="number" min="1"></label>
+              <label class="fld"><span class="lb">台账保留条数</span><input name="usage_max_entries" type="number" min="100"><span class="hint">同时决定用量页可回溯的时长</span></label>
+              <label class="fld"><span class="lb">短 RPC 超时（秒）</span><input name="timeout_seconds" type="number" min="1"><span class="hint">[重启] 聊天流不受限</span></label>
+              <label class="fld"><span class="lb">登录态役龄播报阈值（天）</span>
+                <input name="session_renew_before_days" type="number" min="0">
+                <span class="hint">到点在日志播报一次（默认 14）；本地到期日是估计值，不作判据</span></label>
               <label class="fld"><span class="lb">全局出口代理</span><input name="proxy" placeholder="http://127.0.0.1:7890"><span class="hint">[重启] 账号级 proxy 优先</span></label>
               <label class="fld"><span class="lb">凭证目录 / 状态文件 / 日志目录</span>
                 <div class="inline"><input name="auth_dir" placeholder="./auths"><input name="state_file" placeholder="./data/state.json"><input name="log_dir" placeholder="./logs"></div>
                 <span class="hint">[重启] 三个路径</span></label>
             </div>
-            <div class="hr"></div>
+            <h4 class="sub">日志</h4>
+            <div class="switch"><span class="lb">记录每请求一行日志</span><input type="checkbox" name="log_requests"></div>
             <div class="switch"><span class="lb">模型名缺前缀时自动补 imodel/</span><input type="checkbox" name="strip_model_prefix"></div>
           </div>
-        </div>
-
-        <div class="box">
-          <header><h3>日志</h3></header>
-          <div class="pad">
-            <div class="switch"><span class="lb">记录每请求一行日志</span><input type="checkbox" name="log_requests"></div>
-            <div class="switch"><span class="lb">记录调用来源（客户端 IP / User-Agent）</span><input type="checkbox" name="log_client_info"></div>
-            <div class="hint">关闭来源记录后，「运行日志」页的请求记录不再显示 IP / UA。改动即时生效。</div>
-          </div>
-        </div>
+        </details>
 
         <div class="savebar">
           <span class="grow"></span>

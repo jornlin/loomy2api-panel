@@ -161,10 +161,5 @@
   "_usage_max_entries": "请求台账内存保留条数（同时逐条追加到 state 同目录 usage.jsonl）。它同时决定用量页能看到的时长上限：面板只按内存汇总，每条约 400B，繁忙部署单日 4 万+ 请求，2 万条只覆盖几小时，「今天 / 近 7 天」会被静默截断成同一小段",
 
   "log_requests": true,
-  "log_client_info": true,
-  "_log": "是否打印每请求一行日志 / 是否记录调用来源 IP 与 UA",
-
-  "identity_mode": "per_account",
-  "sessions_from_client": true,
-  "_identity_mode": "per_account = 每账号一套设备身份占位；client = 完全镜像客户端"
+  "_log_requests": "是否打印每请求一行日志；调用来源（客户端 IP / UA）始终记录，无开关"
 }

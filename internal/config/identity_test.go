@@ -1,10 +1,45 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+// TestDeprecatedKeysStripped 失效键既不被读取，也不会在保存时写回文件。
+func TestDeprecatedKeysStripped(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	old := `{"identity_mode":"client","sessions_from_client":false,"log_client_info":false,"listen":":17890"}`
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.IdentityMode != "" || cfg.SessionsFromClient || cfg.SendClientInfo {
+		t.Fatalf("失效键不应被读取：%q %v %v", cfg.IdentityMode, cfg.SessionsFromClient, cfg.SendClientInfo)
+	}
+	// 面板整表回传时旧键可能还在 patch 里：保存后必须从文件消失。
+	if _, err := cfg.Save(map[string]any{"identity_mode": "client", "log_requests": true}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(path)
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range DeprecatedKeys {
+		if _, ok := m[k]; ok {
+			t.Errorf("保存后文件里仍有失效键 %s", k)
+		}
+	}
+	// 仍含失效键的旧文件也能正常启动（不因未知/失效键报错）。
+	if _, err := Load(path); err != nil {
+		t.Fatalf("含失效键的配置应能加载：%v", err)
+	}
+}
 
 // TestIdentityKeysRequireRestart 身份头与 loomy_version 在 main 装配时写入上游客户端，
 // 面板保存后必须报「需重启」，否则会显示已保存但实际不生效。
