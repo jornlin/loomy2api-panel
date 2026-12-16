@@ -31,7 +31,7 @@ const (
 	//   GET  {WorkspaceBase}/api/workspace/auth/points-summary
 	//   POST {WorkspaceBase}/api/workspace/points/daily-check-in
 	DefaultWorkspaceBase = "https://loomy.xunfei.cn"
-	DefaultAccountApp  = "GM3LOOMY"
+	DefaultAccountApp    = "GM3LOOMY"
 
 	// 客户端自带的账号服务签名常量。可被配置覆盖。
 	DefaultAccessKeyID     = "2thryby66wxi53sk"
@@ -114,13 +114,13 @@ type Config struct {
 	StateFile      string   `json:"state_file"`
 	LogDir         string   `json:"log_dir"`
 
-	Upstream     string `json:"upstream"`
-	AccountBase  string `json:"account_base"`
+	Upstream      string `json:"upstream"`
+	AccountBase   string `json:"account_base"`
 	WorkspaceBase string `json:"workspace_base"`
-	AccountAppID string `json:"account_appid"`
-	AccessKeyID  string `json:"access_key_id"`
-	AccessKeySec string `json:"access_key_secret"`
-	LoomyVersion string `json:"loomy_version"`
+	AccountAppID  string `json:"account_appid"`
+	AccessKeyID   string `json:"access_key_id"`
+	AccessKeySec  string `json:"access_key_secret"`
+	LoomyVersion  string `json:"loomy_version"`
 	// 2.0.0 客户端的身份头。为空表示不发送，行为与 1.x 完全一致。
 	ClientIdentity string `json:"x_loomy_client"`    // X-Loomy-Client，如 loomy-desktop/2.0.0
 	KernelIdentity string `json:"x_loomy_kernel"`    // X-Loomy-Kernel，如 pi/1.4.0
@@ -237,9 +237,9 @@ type Config struct {
 // 它们曾出现在 config.json 与面板表单里，但没有任何运行时代码读取。
 // 加载时从文件中剥离并在日志里提示一次，避免操作者以为改了它有效果。
 var DeprecatedKeys = []string{
-	"identity_mode",         // 身份模式固定为「每号一套设备身份」
-	"sessions_from_client",  // 镜像客户端会话头的能力从未实现
-	"log_client_info",       // 请求来源记录始终开启；无开关
+	"identity_mode",        // 身份模式固定为「每号一套设备身份」
+	"sessions_from_client", // 镜像客户端会话头的能力从未实现
+	"log_client_info",      // 请求来源记录始终开启；无开关
 }
 
 // saveMu 配置文件的写盘互斥（包级：Save 会整体替换 Config，实例级锁无从复制）。
