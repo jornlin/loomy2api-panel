@@ -24,6 +24,9 @@
   "account_base": "https://account.xfinfr.com",
   "_account_base": "[重启] 讯飞账号服务",
 
+  "workspace_base": "https://loomy.xunfei.cn",
+  "_workspace_base": "[重启] 2.0 积分/签到服务（官网同源）：读 auth/points-summary、POST points/daily-check-in 领每日积分；空 = 用默认",
+
   "account_appid": "GM3LOOMY",
   "access_key_id": "",
   "_access_key_id": "账号服务签名用 access key id；空 = 用客户端内置常量",

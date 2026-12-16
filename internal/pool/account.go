@@ -76,6 +76,11 @@ type Account struct {
 	DailyUsed      *int64 `json:"daily_used,omitempty"`
 	DailyCycleDate string `json:"daily_cycle_date,omitempty"`
 	QuotaAt        int64  `json:"quota_updated_at,omitempty"`
+	// WorkspaceVerified 这份额度快照的 daily 是否来自 2.0 points-summary（权威）。
+	// true  → DailyBalance 是 2.0 的 daily，可信（0 就是今天真没有，不能当可用）。
+	// false → 2.0 不可用，DailyBalance 是 0.9 records 的旧视图（可能虚高 5000），
+	//         只能用旧口径兜底（此时视为「有每日」以免 2.0 故障时全池停摆）。
+	WorkspaceVerified bool `json:"workspace_verified,omitempty"`
 
 	// 邀请码与激活状态（邀请页用；都是长期事实，落盘）。
 	//   Invites      —— 这个号**自己的**码，随每次额度刷新（first-login）更新；
@@ -810,7 +815,15 @@ func (a *Account) DailyUsableToday() bool {
 	if a.DailyBalance == nil || *a.DailyBalance <= 0 {
 		return false
 	}
-	return a.DailyCycleDate == todayKey()
+	if a.WorkspaceVerified && a.DailyCycleDate == todayKey() {
+		// 2.0 权威口径：daily > 0 ⇔ 今天真的领到了（未领时 2.0 daily=0）。
+		return true
+	}
+	if !a.WorkspaceVerified {
+		// 2.0 不可用（降级）：沿用 0.9 旧口径，避免全池停摆。
+		return a.DailyCycleDate == todayKey()
+	}
+	return false
 }
 
 // CheckinDone 今日是否已完成签到（额度快照的周期日 == 今天）。
@@ -975,6 +988,7 @@ func (a *Account) Public() map[string]any {
 		out["daily_used"] = *a.DailyUsed
 	}
 	out["daily_cycle_date"] = a.DailyCycleDate
+	out["workspace_verified"] = a.WorkspaceVerified
 	return out
 }
 
@@ -1036,6 +1050,7 @@ func (a *Account) SetQuota(q *upstream.Quota) {
 	a.Balance, a.DailyBalance, a.Available = q.Balance, q.Daily, q.Available
 	a.Permanent, a.DailyQuota, a.DailyUsed = q.Permanent, q.DailyQuota, q.DailyUsed
 	a.DailyCycleDate, a.QuotaAt = q.CycleDate, q.RefreshedAt
+	a.WorkspaceVerified = q.Workspace
 	if len(q.Invitations) > 0 {
 		a.Invites = q.Invitations
 	}
@@ -1124,6 +1139,7 @@ func AccountFromMap(raw map[string]any, index int) *Account {
 	acc.DailyQuota = ptrFrom(raw, "daily_quota")
 	acc.DailyUsed = ptrFrom(raw, "daily_used")
 	acc.DailyCycleDate = strOf(raw["daily_cycle_date"])
+	acc.WorkspaceVerified, _ = raw["workspace_verified"].(bool)
 	acc.QuotaAt = int64Of(raw["quota_updated_at"])
 	return acc
 }
@@ -1255,6 +1271,9 @@ func (a *Account) persisted() map[string]any {
 	}
 	if a.QuotaAt != 0 {
 		out["quota_updated_at"] = a.QuotaAt
+	}
+	if a.WorkspaceVerified {
+		out["workspace_verified"] = true
 	}
 	// 模型一致性计数必须落盘：面板的「模型回落」列是账号质量判据，
 	// 重启归零会让一个长期回落的号重新看起来「干净」。

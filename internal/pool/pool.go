@@ -780,6 +780,7 @@ func (p *Pool) stateSnapshot() map[string]any {
 			"dailyQuota":   a.DailyQuota,
 			"dailyUsed":    a.DailyUsed,
 			"dailyCycle":   a.DailyCycleDate,
+			"workspaceVerified": a.WorkspaceVerified,
 			"quotaAt":      a.QuotaAt,
 			// 当日记账也落盘：否则重启后「今日赠送剩余 / 今日永久消耗」从零起算，
 			// 面板上的「今日」名不副实。跨日由 dayKey 判定，旧数据不会被当今天。
@@ -893,6 +894,9 @@ func (p *Pool) ApplyState() {
 			a.DailyUsed = ptrInt64(st["dailyUsed"])
 			if v, ok := st["dailyCycle"].(string); ok {
 				a.DailyCycleDate = v
+			}
+			if v, ok := st["workspaceVerified"].(bool); ok {
+				a.WorkspaceVerified = v
 			}
 			a.QuotaAt = int64Of(st["quotaAt"])
 		}

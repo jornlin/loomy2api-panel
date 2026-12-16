@@ -76,6 +76,8 @@ func main() {
 	upTimeout := time.Duration(cfg.TimeoutSecond) * time.Second
 	up := upstream.NewClientWithIdentity(cfg.Upstream, cfg.LoomyVersion, cfg.Proxy, upTimeout,
 		cfg.ClientIdentity, cfg.KernelIdentity, cfg.DeviceIdentity)
+	// 2.0 积分/签到服务（与模型网关不同域名）：用于每日积分权威口径 + 自动领取。
+	up.WorkspaceBase = cfg.WorkspaceBase
 
 	akID, akSecret := cfg.AccessKey()
 	accClient := account.NewClient(cfg.AccountBase, cfg.AccountAppID, akID, akSecret, cfg.Proxy)

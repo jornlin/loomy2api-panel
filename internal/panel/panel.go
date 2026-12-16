@@ -524,7 +524,13 @@ func (p *Panel) checkinAll(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				item.Error = err.Error()
 			} else {
-				item.Granted = res != nil && !res.AlreadyProcessed
+				if res != nil {
+					if res.Workspace {
+						item.Granted = res.DailyGranted
+					} else {
+						item.Granted = !res.AlreadyProcessed
+					}
+				}
 				p.persist(a)
 			}
 			results = append(results, item)
@@ -554,7 +560,9 @@ func (p *Panel) doCheckinCtx(ctx context.Context, acc *pool.Account) (*upstream.
 	acc.SetLastError("") // 这次签到成功了，之前那条失败描述已过期
 	acc.SetQuota(res.Quota)
 	verb := "已领取新额度"
-	if res.AlreadyProcessed {
+	if res.Workspace && !res.DailyGranted {
+		verb = "本周期已领过"
+	} else if !res.Workspace && res.AlreadyProcessed {
 		verb = "本周期已领过"
 	}
 	p.Logf("账号 %s 签到：%s（每日 %d/%d，长期 %d，可用 %d）", acc.Name,
@@ -778,6 +786,9 @@ func (p *Panel) refreshAll(w http.ResponseWriter, r *http.Request) {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			err := p.refreshQuotaCtx(ctx, a)
+			if err == nil {
+				p.persist(a)
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			item := map[string]any{"name": a.Name, "ok": err == nil}

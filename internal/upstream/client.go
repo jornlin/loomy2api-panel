@@ -47,6 +47,10 @@ type Client struct {
 	Proxy   string
 	Timeout time.Duration
 
+	// WorkspaceBase 2.0 积分/签到服务的根（https://loomy.xunfei.cn），
+	// 与模型网关 BaseURL 是两套服务；空则跳过 2.0 侧的额度读取/领取。
+	WorkspaceBase string
+
 	// 2.0.0 身份头，空表示不发送。
 	ClientIdentity string
 	KernelIdentity string
@@ -374,6 +378,10 @@ type Quota struct {
 	// Invitations 这个号**自己的**邀请码（first-login.invitationCodes）。
 	// 每号一个，带 usedCount/maxUses；只有 first-login 会下发，records 不给。
 	Invitations []InviteCode
+	// Workspace 本次额度是否已用 2.0 points-summary 的权威口径覆盖
+	// （daily=2.0 daily、balance=permanent、available=permanent+daily）。
+	// false = 2.0 侧不可用，回退 0.9 读数。
+	Workspace bool
 }
 
 // available 取可用总额；上游没给 availableBalance 时按 balance+daily 估。
@@ -569,8 +577,62 @@ func (c *Client) Quota(ctx context.Context, session string) (*Quota, error) {
 			q.Available = ptrI64(data["currentBalance"])
 		}
 	}
+
+	// ── 2.0 每日积分口径（权威） ──────────────────────────────────────
+	//
+	// 0.9 的 points/records.dailyBalance 是「登录即给满」的旧视图，它不看 2.0
+	// 的领取状态：2.0 侧 daily 还停在 0 时，它照样报 5000。gateway 按那个数
+	// 放流量，上游却按 2.0 的 daily 扣费 → 静默烧永久积分。
+	//
+	// 所以这里必须问 2.0：
+	//   1) GET points-summary → daily / permanent / dailyCheckIn
+	//   2) dailyCheckIn.status == "available" → POST daily-check-in 领取（幂等）
+	//   3) 用 2.0 的 daily 覆盖 q.Daily（今日真正可用的每日额度）
+	//      q.Balance 用 permanent（两边同值，取 2.0 更权威）
+	//
+	// 2.0 失败不致命：回退 0.9 读数，但会在 DailySource 上标明，供上层降级判断。
+	if ws, _, werr := c.ensureWorkspaceDaily(ctx, session); werr == nil && ws != nil {
+		if ws.CheckIn.BusinessDate != "" {
+			q.CycleDate = ws.CheckIn.BusinessDate
+		}
+		q.Daily = &ws.Daily
+		q.Balance = &ws.Permanent
+		if ws.CheckIn.Amount > 0 && q.DailyQuota == nil {
+			amount := ws.CheckIn.Amount
+			q.DailyQuota = &amount
+		}
+		avail := ws.Permanent + ws.Daily
+		q.Available = &avail
+		q.Workspace = true
+	}
 	q.RefreshedAt = time.Now().Unix()
 	return q, nil
+}
+
+// ensureWorkspaceDaily 读 2.0 当日额度；若今日签到状态是 available 则代领。
+//
+// 这是「每日积分真的到账」的唯一正确方式：0.9 的 first-login 只刷新 0.9 侧
+// 视图，不会让 2.0 的 daily 从 0 变 5000。幂等：已 claimed 不会再给分。
+func (c *Client) ensureWorkspaceDaily(ctx context.Context, session string) (*WorkspacePoints, bool, error) {
+	if strings.TrimSpace(c.WorkspaceBase) == "" {
+		return nil, false, fmt.Errorf("workspace base 未配置")
+	}
+	ws, err := c.WorkspaceSummary(ctx, session)
+	if err != nil {
+		return nil, false, err
+	}
+	claimed := false
+	if ws.CheckIn.Status == "available" && ws.CheckIn.BusinessDate != "" {
+		if _, derr := c.DailyCheckIn(ctx, session, ws.CheckIn.BusinessDate); derr != nil {
+			return ws, false, nil // 领取失败：回传给上层，额度仍按当前 daily
+		}
+		claimed = true
+		// 领取成功后重读，拿到真正的 daily（≈5000）
+		if ws2, err2 := c.WorkspaceSummary(ctx, session); err2 == nil {
+			ws = ws2
+		}
+	}
+	return ws, claimed, nil
 }
 
 // Points 查询积分流水汇总（面板额度页）。
@@ -701,6 +763,8 @@ func (c *Client) FirstLoginWith(ctx context.Context, session, inviteCode, device
 // CheckinResult 一次「签到/领取每日积分」的结构化结果（抓包核对过的字段）。
 type CheckinResult struct {
 	AlreadyProcessed bool         // 本周期已领过（重复调用不会重复给分）
+	DailyGranted     bool         // 本次调用真正替号领到了 2.0 当日每日积分（status available→claimed）
+	Workspace        bool         // 额度已用 2.0 points-summary 权威口径覆盖（daily/permanent/current）
 	CurrentBalance   int64        // 当前可用总额
 	PermanentBalance int64        // 普通长期积分
 	DailyBalance     int64        // 每日赠送剩余
@@ -754,6 +818,34 @@ func (c *Client) checkin(ctx context.Context, session, inviteCode, deviceID stri
 		CycleDate:   res.CycleDate,
 		RefreshedAt: time.Now().Unix(),
 		Invitations: res.Invitations,
+	}
+	// 2.0 每日积分才是权威：0.9 的 first-login 不会让 2.0 的 daily 从 0 变 5000。
+	// 这里顺手调 2.0 points-summary + daily-check-in（幂等），把结果覆盖进来。
+	if ws, claimed, werr := c.ensureWorkspaceDaily(ctx, session); werr == nil && ws != nil {
+		res.Workspace = true
+		res.DailyGranted = claimed
+		if ws.CheckIn.BusinessDate != "" {
+			res.CycleDate = ws.CheckIn.BusinessDate
+		}
+		res.DailyBalance = ws.Daily
+		res.PermanentBalance = ws.Permanent
+		res.CurrentBalance = ws.Permanent + ws.Daily
+		if ws.CheckIn.Amount > 0 {
+			res.DailyQuota = ws.CheckIn.Amount
+		}
+		res.DailyConsumed = res.DailyQuota - ws.Daily
+		if res.DailyConsumed < 0 {
+			res.DailyConsumed = 0
+		}
+		res.Quota.Daily = &ws.Daily
+		res.Quota.Balance = &ws.Permanent
+		res.Quota.Permanent = &ws.Permanent
+		avail := ws.Permanent + ws.Daily
+		res.Quota.Available = &avail
+		res.Quota.DailyQuota = &res.DailyQuota
+		res.Quota.DailyUsed = &res.DailyConsumed
+		res.Quota.CycleDate = res.CycleDate
+		res.Quota.Workspace = true
 	}
 	return res, nil
 }
@@ -944,4 +1036,133 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n]
+}
+
+
+// ------------------------------------------------------------------ 2.0 积分/签到
+//
+// 2.0 桌面客户端把「每日积分」拆成两步：
+//   GET  {ws}/api/workspace/auth/points-summary   读永久/每日/签到状态
+//   POST {ws}/api/workspace/points/daily-check-in  按 businessDate 领取当天 5000
+//
+// 与 0.9 的 points/records(dailyBalance) + points/first-login 是**同一份每日
+// 额度**的两套视图（实测：2.0 领完后 legacy dailyBalance 立刻同步）。但只有
+// 2.0 的 daily-check-in 能把 daily 从 0 变 5000；gateway 之前只打 first-login，
+// 2.0 侧 daily 一直停在 0，请求就静默改扣永久积分（上游不报错、照常 200）。
+
+// WorkspaceDailyCheckIn 2.0 签到状态。
+type WorkspaceDailyCheckIn struct {
+	Status       string // available | claimed | inactive
+	Amount       int64
+	BusinessDate string
+	ResetsAt     string
+}
+
+// WorkspacePoints 2.0 points-summary 的 data。
+type WorkspacePoints struct {
+	Permanent int64
+	Daily     int64
+	CheckIn   WorkspaceDailyCheckIn
+}
+
+func wsURL(base, path string) string {
+	return strings.TrimRight(base, "/") + "/api/workspace/" + strings.TrimLeft(path, "/")
+}
+
+// WorkspaceSummary 读 2.0 auth/points-summary（返回 data 里的结构化字段）。
+func (c *Client) WorkspaceSummary(ctx context.Context, session string) (*WorkspacePoints, error) {
+	if strings.TrimSpace(c.WorkspaceBase) == "" {
+		return nil, fmt.Errorf("workspace base 未配置")
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, wsURL(c.WorkspaceBase, "auth/points-summary"), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header = c.Headers(session, nil)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("/auth/points-summary HTTP %d", resp.StatusCode)
+	}
+	var env struct {
+		Success bool           `json:"success"`
+		Data    map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, err
+	}
+	if !env.Success || env.Data == nil {
+		return nil, fmt.Errorf("/auth/points-summary 业务失败")
+	}
+	wp := &WorkspacePoints{
+		Permanent: int64(num(env.Data["permanent"])),
+		Daily:     int64(num(env.Data["daily"])),
+	}
+	if ci, ok := env.Data["dailyCheckIn"].(map[string]any); ok {
+		wp.CheckIn = WorkspaceDailyCheckIn{
+			Status:       str(ci["status"]),
+			Amount:       int64(num(ci["amount"])),
+			BusinessDate: str(ci["businessDate"]),
+			ResetsAt:     str(ci["resetsAt"]),
+		}
+	}
+	return wp, nil
+}
+
+// DailyCheckIn 2.0 领取当天每日积分：POST points/daily-check-in {businessDate}。
+// 上游幂等：已领过返回 status=claimed，不会重复给分。
+func (c *Client) DailyCheckIn(ctx context.Context, session, businessDate string) (*WorkspaceDailyCheckIn, error) {
+	if strings.TrimSpace(c.WorkspaceBase) == "" {
+		return nil, fmt.Errorf("workspace base 未配置")
+	}
+	if strings.TrimSpace(businessDate) == "" {
+		return nil, fmt.Errorf("businessDate 为空")
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
+	defer cancel()
+	body, _ := json.Marshal(map[string]any{"businessDate": businessDate})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, wsURL(c.WorkspaceBase, "points/daily-check-in"), strings.NewReader(string(body)))
+	if err != nil {
+		return nil, err
+	}
+	req.Header = c.Headers(session, nil)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("/points/daily-check-in HTTP %d", resp.StatusCode)
+	}
+	var env struct {
+		Success bool           `json:"success"`
+		Data    map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, err
+	}
+	if !env.Success {
+		return nil, fmt.Errorf("/points/daily-check-in 业务失败")
+	}
+	ci, _ := env.Data["dailyCheckIn"].(map[string]any)
+	out := &WorkspaceDailyCheckIn{
+		Status:       str(ci["status"]),
+		Amount:       int64(num(ci["amount"])),
+		BusinessDate: str(ci["businessDate"]),
+		ResetsAt:     str(ci["resetsAt"]),
+	}
+	return out, nil
 }

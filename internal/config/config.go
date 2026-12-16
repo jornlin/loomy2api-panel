@@ -27,6 +27,10 @@ import (
 const (
 	DefaultModelBase   = "https://loomyad.xunfei.cn/api/v1"
 	DefaultAccountBase = "https://account.xfinfr.com"
+	// DefaultWorkspaceBase 2.0 积分/签到服务（官网同一套）：
+	//   GET  {WorkspaceBase}/api/workspace/auth/points-summary
+	//   POST {WorkspaceBase}/api/workspace/points/daily-check-in
+	DefaultWorkspaceBase = "https://loomy.xunfei.cn"
 	DefaultAccountApp  = "GM3LOOMY"
 
 	// 客户端自带的账号服务签名常量。可被配置覆盖。
@@ -112,6 +116,7 @@ type Config struct {
 
 	Upstream     string `json:"upstream"`
 	AccountBase  string `json:"account_base"`
+	WorkspaceBase string `json:"workspace_base"`
 	AccountAppID string `json:"account_appid"`
 	AccessKeyID  string `json:"access_key_id"`
 	AccessKeySec string `json:"access_key_secret"`
@@ -376,6 +381,7 @@ var envMap = map[string]string{
 	"LOOMY_STATE_FILE":          "state_file",
 	"LOOMY_UPSTREAM":            "upstream",
 	"LOOMY_ACCOUNT_BASE":        "account_base",
+	"LOOMY_WORKSPACE_BASE":      "workspace_base",
 	"LOOMY_AK_ID":               "access_key_id",
 	"LOOMY_AK_SECRET":           "access_key_secret",
 	"LOOMY_LOOMY_VERSION":       "loomy_version",
@@ -458,6 +464,9 @@ func (c *Config) normalize() {
 	}
 	if c.AccountBase == "" {
 		c.AccountBase = DefaultAccountBase
+	}
+	if c.WorkspaceBase == "" {
+		c.WorkspaceBase = DefaultWorkspaceBase
 	}
 	if c.AccountAppID == "" {
 		c.AccountAppID = DefaultAccountApp
@@ -644,7 +653,7 @@ func (c *Config) Save(patch map[string]any) ([]string, error) {
 }
 
 // restartKeys 改动后需要重启进程才生效的装配期字段。
-var restartKeys = []string{"listen", "auth_dir", "state_file", "upstream", "account_base", "log_dir",
+var restartKeys = []string{"listen", "auth_dir", "state_file", "upstream", "account_base", "workspace_base", "log_dir",
 	// 上游客户端在 main 里只装配一次（loomy_version 与 2.0.0 身份头都在装配期写入），
 	// 面板改这些必须重启，否则会显示「已保存」但实际不生效。
 	"loomy_version", "x_loomy_client", "x_loomy_kernel", "x_loomy_device_id",
