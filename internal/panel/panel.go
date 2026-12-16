@@ -460,7 +460,7 @@ func (p *Panel) loginAccount(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": acc.Public()})
 }
 
-// checkinAccount 单号签到/领取每日积分（官方客户端同款 first-login，幂等）。
+// checkinAccount 单号签到/领取每日积分（2.0 daily-check-in，幂等）。
 func (p *Panel) checkinAccount(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	acc := p.pool.Get(name)
@@ -491,7 +491,7 @@ func (p *Panel) checkinAccount(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// checkinAll 全池签到：对每个会话有效的账号调一次 first-login。
+// checkinAll 全池签到：对每个会话有效的账号调一次 Checkin（2.0 daily-check-in 幂等）。
 func (p *Panel) checkinAll(w http.ResponseWriter, r *http.Request) {
 	accounts := p.pool.All()
 	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
@@ -833,7 +833,7 @@ func (p *Panel) refreshQuota(acc *pool.Account) {
 	p.persist(acc)
 }
 
-// checkinAndRefresh 复刻真实客户端的登录后动作链：先调 first-login 领每日积分
+// checkinAndRefresh 复刻真实客户端的登录后动作链：先调 Checkin（2.0 daily-check-in 领每日积分）
 // （幂等，失败不阻断），再拉一次完整额度快照落盘。
 func (p *Panel) checkinAndRefresh(acc *pool.Account) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -843,7 +843,7 @@ func (p *Panel) checkinAndRefresh(acc *pool.Account) {
 	} else {
 		p.persist(acc)
 	}
-	// 签到成功时 SetQuota 已写入 first-login 口径；这里补 records 侧余额。
+	// 签到成功时 SetQuota 已写入 2.0 daily 口径；这里补 records 侧余额。
 	if err := p.refreshQuotaCtx(ctx, acc); err != nil {
 		p.Logf("账号 %s 额度刷新失败：%v", acc.Name, err)
 		return

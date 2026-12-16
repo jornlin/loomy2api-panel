@@ -357,23 +357,22 @@ func (c *Client) modelsFrom(ctx context.Context, suffix, session string) ([]conf
 
 // Quota 额度快照。字段全部来自上游真实响应，不做本地推算：
 //
-//	GET  points/records      → balance / dailyBalance / availableBalance
-//	POST points/first-login  → permanentBalance / dailyQuota / dailyConsumed / dailyCycleDate
+//	GET  points/records                → balance / dailyBalance / availableBalance
+//	POST points/first-login            → permanentBalance / dailyQuota / dailyConsumed / dailyCycleDate
+//	GET  {workspace}/auth/points-summary → permanent / daily / dailyCheckIn（权威）
+//	POST {workspace}/points/daily-check-in → 领当日每日积分（Quota 内自动，幂等）
 //
-// 为什么必须同时打两个端点：points/records 只回三个余额字段，dailyQuota 与
-// dailyConsumed 只有 first-login 才给。早期版本只读 points/records，导致
-// 「每日赠送额度」与「当日已用」始终为空（面板显示 ——）。
-//
-// 口径（上游明确）：每日赠送额度登录后刷新为 5000；扣费时先扣活动/兑换码
-// 来源的积分，再扣普通长期积分（permanentBalance）。
+// 每日额度以 2.0 points-summary 为准：0.9 的 dailyBalance 未领 2.0 时也报 5000，
+// 不能用来判断「今天有没有每日可用」。2.0 不可用时回退 0.9 读数并置 Workspace=false。
+// 扣费时先扣每日赠送，再扣普通长期积分（permanentBalance）。
 type Quota struct {
-	Balance     *int64 // 普通长期积分余额（points/records.balance）
-	Daily       *int64 // 每日赠送剩余（points/records.dailyBalance）
-	Available   *int64 // 可用总额（points/records.availableBalance）
-	Permanent   *int64 // 长期积分（first-login.permanentBalance）
-	DailyQuota  *int64 // 每日赠送上限，通常 5000（first-login.dailyQuota）
-	DailyUsed   *int64 // 当日已消耗（first-login.dailyConsumed）
-	CycleDate   string // 每日额度所属日期，形如 2026-10-21（first-login.dailyCycleDate）
+	Balance     *int64 // 普通长期积分余额（2.0 permanent，= 0.9 balance）
+	Daily       *int64 // 每日赠送剩余（2.0 daily；2.0 不可用时回退 0.9 dailyBalance）
+	Available   *int64 // 可用总额（2.0：permanent + daily）
+	Permanent   *int64 // 长期积分（2.0 permanent / 0.9 first-login.permanentBalance）
+	DailyQuota  *int64 // 每日赠送上限，通常 5000（2.0 dailyCheckIn.amount / 0.9 first-login.dailyQuota）
+	DailyUsed   *int64 // 当日已消耗（dailyQuota − daily）
+	CycleDate   string // 每日额度所属日期，形如 2026-12-16（2.0 dailyCheckIn.businessDate）
 	RefreshedAt int64  // 快照取得时间（unix 秒）
 	// Invitations 这个号**自己的**邀请码（first-login.invitationCodes）。
 	// 每号一个，带 usedCount/maxUses；只有 first-login 会下发，records 不给。
@@ -536,8 +535,12 @@ func (c *Client) Redeem(ctx context.Context, session, code string) (map[string]a
 
 // Quota 查询积分余额。上游只认 camelCase 的 pageSize（下划线会被静默忽略）。
 //
-// 两个端点都打：records 给余额，first-login 给每日额度口径。first-login 是
-// 幂等的（已领过回 alreadyProcessed=true），顺带完成「每日登录刷新额度」。
+// 三个来源依次打：
+//  1. 0.9 records 给余额（balance / dailyBalance / availableBalance）；
+//  2. 0.9 first-login 给每日额度口径与邀请码（幂等，已领过回 alreadyProcessed=true）；
+//  3. 2.0 points-summary（权威每日口径）：必要时自动 daily-check-in 领取，覆盖 daily。
+//
+// 2.0 不可用时保留 0.9 读数并置 Workspace=false，由上层降级判断。
 func (c *Client) Quota(ctx context.Context, session string) (*Quota, error) {
 	q := &Quota{}
 	// 该端点上游只挂 GET，POST 会直接 404（额度刷新曾因此永久失败）。

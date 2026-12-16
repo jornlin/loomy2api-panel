@@ -3,6 +3,7 @@
 > 核对对象：本机已安装的官方客户端 `Loomy.app` 2.0.0（`com.loomy.desktop`，Electron，`loomy-desktop-v2`）
 > 对比基线：loomy2api-panel `2e01c49`（按 0.9.38 逆向）
 > 生成方式：静态解包 `Resources/app` + 用真实账号对上游做契约探针（2026-12-12）
+> 修订：2026-12-16 补充 2.0 每日积分 workspace 端点（`auth/points-summary` / `points/daily-check-in`）
 > 结论：**旧通道整体兼容，2.0 新增能力需补齐；有三处需要修正。**
 
 ---
@@ -26,6 +27,7 @@
 | 模型网关 | `/desktop/models` | **新增端点**，仓库仍在用 `/models` ⚠️ |
 | 积分 | `GET /points/records` | **不变**（探针旧新契约均 200） |
 | 积分 | `points/activation`、`points/first-login` 等 | 2.0 代码中已无 → 旧能力，实测仍在 |
+| 积分 | `GET /api/workspace/auth/points-summary`、`POST /api/workspace/points/daily-check-in` | **2.0 新增（2026-12-16 修订）**：2.0 的每日积分走 workspace 域，`daily` 初始 0、须 `daily-check-in` 领取；已接入 `upstream.WorkspaceSummary` / `DailyCheckIn`（见 `PROTOCOL.md` §5.3） |
 | 版本 | `/api/v1/version/check` | **不变**，实测 `version=0.9.38` 返回“有更新，需升到 2.0.0” |
 
 **需要修正的三处**：

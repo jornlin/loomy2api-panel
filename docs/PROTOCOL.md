@@ -227,8 +227,22 @@ body: { model, messages, temperature, max_tokens, stream,
 
 ### 5.3 额度与积分
 
+> **2026-12-16 口径修正（重要）**：每日积分有**两套视图**，不是同一份数据的同一写法：
+> - **2.0 口径（权威）**：`GET {workspace_base}/api/workspace/auth/points-summary`
+>   返回 `permanent / daily / dailyCheckIn{status,amount,businessDate,resetsAt}`；
+>   当日 `daily` 初始为 0，**必须 `POST {workspace_base}/api/workspace/points/daily-check-in {businessDate}` 才变 5000**
+>   （幂等：已领返回 `status: claimed`）。
+> - **0.9 口径（旧视图）**：`points/records.dailyBalance` / `points/first-login` 的 `dailyBalance`
+>   是同一额度的旧读法，**未领时照样报 5000**，它不看 2.0 的领取状态。
+>
+> ⚠️ 网关曾只按 0.9 的 5000 放流量，上游却按 2.0 的 `daily`（未领=0）扣费 → 请求静默改扣
+> `permanent`（`consumeSource=permanent`，状态码仍 200）。所以**每日额度必须以 2.0 的
+> `points-summary.daily` 为准**，并在 `dailyCheckIn.status == available` 时自动调
+> `daily-check-in` 领取；`Quota.Daily` 用 2.0 覆盖，`Quota.DailyQuota` 取 `dailyCheckIn.amount`。
+> 2.0 服务不可用时才回退 0.9 旧口径（`Quota.Workspace=false`）。
+
 ```
-availableBalance = balance（长期积分）+ dailyBalance（每日赠送剩余）
+availableBalance = permanent（长期积分）+ daily（每日赠送剩余）
 ```
 
 模型有倍率（`x0.1` … `x12.0`），决定一次请求扣多少积分；`spark-x` 在 `x0.1` 最便宜。
@@ -278,42 +292,55 @@ POST {base}/points/first-login          # body: {}
 > `dailyCycleDate` 与 `list[].dailyCycleDate` 是两个不同的日期：
 > 前者是当前每日额度所属日（今日），后者是该笔流水发生时所属日。
 
-#### 5.3.2 额度口径（上游明确）
+#### 5.3.2 额度口径（2026-12-16 修订）
 
-- **每日赠送额度登录后刷新为 5000**；客户端每次启动都会调一次 `points/first-login`，
-  该端点是幂等的（当天已领过返回 `alreadyProcessed: true`，不再重复加）。
-- **扣费顺序：先扣活动 / 兑换码来源的积分，再扣普通长期积分**（`permanentBalance`）。
+- **每日赠送要靠 2.0 `daily-check-in` 领取**：`points-summary.daily` 初始为 0，
+  调 `POST points/daily-check-in {businessDate}` 才变 5000（幂等，`status: claimed`）。
+- **`points/first-login` 仍是 0.9 的旧口径**：它返回 `dailyBalance: 5000` / `dailyQuota` /
+  `dailyConsumed` / `dailyCycleDate` / `invitationCodes`，**未领 2.0 时也照样报 5000**，
+  不能用来判断「今天有没有每日额度」。它还有用：邀请码、新号首登归因、日消耗口径。
+- **扣费顺序：先扣每日赠送，再扣普通长期积分**（`permanentBalance`）；用 2.0 口径判断每日有没有余量，否则会静默烧永久。
 
-因此本项目把额度拆成三块展示，不再做单值折算：
+因此本项目把额度拆成三块展示（**以 2.0 口径为准**）：
 
 | 字段 | 来源 | 语义 |
 |---|---|---|
-| `balance` | records.balance | 长期积分余额 |
-| `dailyBalance` | records.dailyBalance | 每日赠送剩余 |
-| `availableBalance` | records.availableBalance | 可用总额 |
-| `permanentBalance` | first-login | 长期积分（口径同上，交叉校验） |
-| `dailyQuota` | first-login | 每日赠送上限（5000） |
-| `dailyConsumed` | first-login | 当日已消耗 |
-| `dailyCycleDate` | first-login | 每日额度所属日 |
+| `balance` / `permanent` | 2.0 points-summary.permanent（= records.balance，同值） | 长期积分余额 |
+| `dailyBalance` / `daily` | 2.0 points-summary.daily | 每日赠送剩余（未领 = 0） |
+| `availableBalance` | 2.0：permanent + daily | 可用总额 |
+| `dailyQuota` | 2.0 dailyCheckIn.amount（= 5000） | 每日赠送上限 |
+| `dailyConsumed` | dailyQuota − daily | 当日已消耗 |
+| `dailyCycleDate` | 2.0 dailyCheckIn.businessDate（= first-login.dailyCycleDate） | 每日额度所属日 |
 
-实现见 `internal/upstream.Quota`；单测 `TestQuotaDailyFromFirstLogin`
-用真实响应样本守着「records 拿不到每日额度、必须走 first-login」这条事实。
+实现见 `internal/upstream.Quota`；单测 `TestQuotaDailyFromFirstLogin`（0.9 侧）与
+`workspace_test.go`（2.0 侧，覆盖/领取失败/降级）共同守着这条链路。
+`Account.DailyUsableToday()` 用 `workspace_verified` 判定：2.0 daily=0 不算可用（不能把
+未领的号当「有每日」放流量），2.0 不可用时才回退 0.9 旧口径。
 
-**签到（领取每日积分）的网关侧适配**：Loomy 没有独立"签到"按钮端点——
-官方客户端每次启动都会调一次 `POST points/first-login` 来刷新每日赠送额度，
-这就是 WorkBuddy 式"模拟登录/签到/领积分"动作在本协议里的等价实现。
-网关把它封装为 `upstream.Checkin`（解析 `alreadyProcessed` / 各额度字段 /
-`invitationCodes`，并直接产出 `Quota` 快照），面板提供：
+**签到（领取每日积分）的网关侧适配**：2.0 客户端有**独立**的签到接口（0.9 没有）：
+
+```
+GET  {workspace_base}/api/workspace/auth/points-summary
+POST {workspace_base}/api/workspace/points/daily-check-in   body {"businessDate":"YYYY-MM-DD"}
+```
+
+2.0 客户端在 UI 点「立即领取」发的是后者；`points/first-login` 只刷新 0.9 的额度口径，
+**不会**让 2.0 的 `daily` 从 0 变 5000。网关封装为 `upstream.WorkspaceSummary` /
+`upstream.DailyCheckIn` / `upstream.ensureWorkspaceDaily`（`Quota()` 与 `Checkin()` 都会调，
+`status == available` 时自动领取，幂等），面板提供：
 
 | 端点 | 行为 |
 |---|---|
-| `POST /panel/api/accounts/{name}/checkin` | 单号签到（幂等，已领过返回 already_processed=true） |
+| `POST /panel/api/accounts/{name}/checkin` | 单号签到：先 0.9 `first-login`，再 2.0 `daily-check-in`（幂等） |
 | `POST /panel/api/checkin_all` | 全池签到（跳过禁用与登录态失效账号） |
 | 登录成功（单号登录 / 新增带密码账号） | 自动链式签到 + 刷额度 |
-| 定时额度刷新（quota_refresh_minutes） | Quota 内部顺带调 first-login，跨日自动续领 |
+| 定时额度刷新（quota_refresh_minutes） | `Quota()` 顺带 `points-summary` + 跨日自动 `daily-check-in` 领取 |
+| 跨日（`untilNextDay`） | 全量刷新一轮，每号自动 `daily-check-in` |
 
-单测 `TestCheckinParsesRealSample` / `TestCheckinAccount` / `TestCheckinAll`
-用抓包样本守着这条链路。
+单测 `TestQuotaWorkspaceDailyOverridesLegacy`（2.0 覆盖 0.9）、
+`TestQuotaWorkspaceUnclaimedDailyIsZero`（领取失败保持 0）、
+`TestQuotaWorkspaceFailureFallsBackToLegacy`（2.0 不可用降级）、
+`TestDailyUsableTodayWorkspaceVerified`（`daily=0` 不算可用）。
 
 #### 5.3.3 两个已踩过的坑
 

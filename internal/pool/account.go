@@ -808,9 +808,12 @@ func todayKey() string { return time.Now().Format("2006-01-02") }
 // DailyUsableToday 今天这份「每日赠送额度」是否还有余额可用。
 //
 // 两个条件缺一不可：余额 > 0 **且**快照周期日就是今天。只看余额会被跨日的旧快照
-// 骗到：每日赠送按自然日清零，昨天的余额今天一分不算，而新一天的额度要一次
-// first-login（后台刷额度顺带完成）才到账 —— 在那之前用这个号，消耗全部记在
-// 永久积分上，且上游不报错（静默改扣、照常 200）。
+// 骗到：每日赠送按自然日清零，昨天的余额今天一分不算。
+//
+// 口径以 2.0 points-summary 为权威（WorkspaceVerified=true）：2.0 的 daily 未领时
+// 恒为 0，所以「daily<=0」就是真的没有，绝不能当可用（否则流量打到它身上就静默
+// 改扣永久积分，上游不报错、照常 200）。只有 2.0 服务不可用时（WorkspaceVerified
+// = false）才回退 0.9 的旧判定，避免全池停摆。
 func (a *Account) DailyUsableToday() bool {
 	if a.DailyBalance == nil || *a.DailyBalance <= 0 {
 		return false
@@ -827,7 +830,8 @@ func (a *Account) DailyUsableToday() bool {
 }
 
 // CheckinDone 今日是否已完成签到（额度快照的周期日 == 今天）。
-// 上游口径：每日登录后 first-login 自动刷新，dailyCycleDate 即为已签到凭证。
+// 周期日来自 2.0 points-summary 的 dailyCheckIn.businessDate（未领 2.0 时该字段
+// 仍会给出当天日期，所以只作展示用；是否真的领到以 DailyUsableToday 为准）。
 func (a *Account) CheckinDone() bool {
 	a.rt.mu.Lock()
 	defer a.rt.mu.Unlock()

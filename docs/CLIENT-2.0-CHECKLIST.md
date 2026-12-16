@@ -78,12 +78,28 @@
 
 ### D3. 需要你决策（不在本次擅自处理）
 
-| # | 事项 | 现状 | 建议 |
+| # | 事项 | 现状（2026-12-16） | 建议 |
 |---|---|---|---|
-| D3-1 | 部署目录 `docker-compose.yml` 含**明文**面板密码与网关密钥，且未提交 | 仍在工作区 | 抽到 `.env`（加入 `.gitignore`），仓库只留模板；已泄露的密钥应轮换 |
-| D3-2 | 生产 17890 仍跑 11-27 旧镜像 | 新代码向后兼容 | 确认后重建，重建期间短暂中断 |
-| D3-3 | 分支是否合并回 `main` | `feat/loomy-client-2.0` 领先 2 个提交 | 审阅后合并或开 PR |
-| D3-4 | 账号池是否跟随 2.0 官网登录 | 目前走账号密码半官方通道 | 如平台收紧，需评估官网登录方案 |
+| D3-1 | 部署目录 `docker-compose.yml` 含**明文**面板密码与网关密钥，且未提交 | ✅ 已解决：密钥已抽到 `.env`（`.gitignore` 忽略），compose 只引用变量 | 已泄露的密钥仍建议轮换 |
+| D3-2 | 生产 17890 仍跑 11-27 旧镜像 | ✅ 已解决：已重建上线（当前含 2.0 每日积分接入） | 无 |
+| D3-3 | 分支是否合并回 `main` | ✅ 已解决：`feat/loomy-client-2.0` 已合并进 `main` | 无 |
+| D3-4 | 账号池是否跟随 2.0 官网登录 | ⏳ 仍开放：目前走账号密码半官方通道 | 如平台收紧，需评估官网登录方案 |
+| D3-5 | 2.0 每日积分接口接入 | ✅ 已解决（2026-12-16）：`Quota()` 改用 `points-summary` + 自动 `daily-check-in`，详见 `docs/PROTOCOL.md` §5.3 | 无 |
+
+> 本清单是一次性迁移验收记录（代码基线 `372e760`），后续变更请看 git log 与 `PROTOCOL.md`。
+
+---
+
+## H. 2.0 每日积分接口（2026-12-16 补充）
+
+| # | 项 | 状态 | 证据 |
+|---|---|---|---|
+| H1 | `GET {workspace_base}/api/workspace/auth/points-summary` 读 `daily/permanent/dailyCheckIn` | ✅ | `upstream.WorkspaceSummary`；`workspace_test.go` |
+| H2 | `POST {workspace_base}/api/workspace/points/daily-check-in {businessDate}` 自动领取 | ✅ | `upstream.DailyCheckIn` / `ensureWorkspaceDaily`；`TestQuotaWorkspaceDailyOverridesLegacy` |
+| H3 | `Quota.Daily` 以 2.0 为准（未领=0，不再按 0.9 的 5000 放流量） | ✅ | `TestQuotaWorkspaceUnclaimedDailyIsZero`；`TestDailyUsableTodayWorkspaceVerified` |
+| H4 | 2.0 不可用优雅降级回 0.9 旧口径 | ✅ | `TestQuotaWorkspaceFailureFallsBackToLegacy` |
+| H5 | `workspace_base` 可配（默认 `https://loomy.xunfei.cn`） | ✅ | `config.go` env `LOOMY_WORKSPACE_BASE` |
+| H6 | 全池 247 号 `workspace_verified=true`、`perm_burned_today=0` | ✅ | 线上 `/panel/api/overview` |
 
 ---
 

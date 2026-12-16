@@ -89,7 +89,7 @@ Loomy2API 是一个自托管的 **反向代理网关**，把讯飞 Loomy（`loom
 | 能力 | 说明 |
 |---|---|
 | 🔑 **密码自动登录** | 存手机号 + 密码，网关自己走 RSA + HMAC-SHA1 签名登录，14 天登录态到期自动重登 |
-| 📅 **模拟签到领积分** | 复刻官方客户端的 `points/first-login`（幂等领每日 5000）：面板单号/全量签到、登录成功自动签到、定时刷新顺带跨日续领 |
+| 📅 **每日积分自动领取** | 2.0 每日积分走 `GET {workspace_base}/api/workspace/auth/points-summary` + `POST .../points/daily-check-in`（幂等领 5000）；额度刷新 / 跨日 / 登录 / 面板签到都会自动领取。0.9 的 `points/first-login` 仍调（邀请码、新手任务、日消耗口径），但每日额度以 2.0 为准 |
 | 🎁 **新手任务直领** | 上游 8 个新手任务合计 **10000 积分**，服务端不校验前置行为，网关纯 API 直领、零 token 消耗 |
 | 🚫 **失效模型台账** | 上游对已下架模型回 404（与账号无关）→ 记成模型级台账、从目录隐藏、请求直接 404，**不罚账号**，30 天 TTL 自愈 + 面板可手动解除 |
 | 🔒 **严格模型校验** | 上游对认不出的模型名不报错，而是静默用默认模型执行（`no-such-model-xyz` → 实际跑 `DeepSeek-V4.1-Flash`）。网关在目录层面直接 404，避免客户端拿到「成功」的错答案 |
@@ -193,7 +193,7 @@ curl http://127.0.0.1:17890/v1/responses \
 | GET | `/healthz` | — | 健康检查（有可用账号 200，否则 503） |
 | GET | `/metrics` | Prometheus | 指标文本 |
 | GET | `/panel/` | — | Web 管理面板 |
-| POST | `/panel/api/accounts/{name}/checkin` | — | 单号签到（幂等） |
+| POST | `/panel/api/accounts/{name}/checkin` | — | 单号签到（2.0 `daily-check-in` 幂等 + 0.9 `first-login`） |
 | POST | `/panel/api/checkin_all` | — | 全量签到（跳过禁用/登录态失效） |
 | POST | `/panel/api/onboarding_all` · `/accounts/{name}/onboarding` | — | 领新手任务（幂等） |
 | GET | `/panel/api/dead_models` · `/dead_models/{model}/clear` | — | 失效模型台账与手动解除 |
@@ -218,6 +218,7 @@ curl http://127.0.0.1:17890/v1/responses \
 | `auth_dir` | `./auths` | 账号凭证目录（改动需重启） |
 | `state_file` | `./data/state.json` | 池状态文件（改动需重启） |
 | `upstream` | `https://loomyad.xunfei.cn/api/v1` | 上游模型网关（改动需重启） |
+| `workspace_base` | `https://loomy.xunfei.cn` | 2.0 积分/签到服务（与官网同源）：读 `auth/points-summary`、`POST points/daily-check-in` 领每日积分；空 = 用默认（改动需重启） |
 | `default_model` | `DeepSeek-V4.1-Flash` | 未指定模型时用（旧值 `deepseek-v4-flash-0731` 上游已 404） |
 | `image_tag_models` | `[]` | 需要把 data URI 图改写成 `<image_base64>` 标记的模型（**默认空 = 透传标准 image_url**，见上文改动 1） |
 | `strategy` | `weighted` | `weighted` / `round_robin` / `balance` / `lru` |
@@ -233,7 +234,7 @@ curl http://127.0.0.1:17890/v1/responses \
 | `proxy` | `""` | 全局出口代理，账号可单独覆盖 |
 
 面板里改配置会区分**热生效**与**需重启**：`listen` / `auth_dir` / `state_file` /
-`upstream` / `account_base` / `log_dir` 改动后需重启，其余立即生效。
+`upstream` / `account_base` / `workspace_base` / `log_dir` 改动后需重启，其余立即生效。
 
 ## 架构
 

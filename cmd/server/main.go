@@ -161,7 +161,7 @@ func background(cfg *config.Config, p *pool.Pool, up *upstream.Client, pl *panel
 	// noted 记录每个账号最近一次役龄播报的凭证签发时间，避免同一份 session 反复刷屏。
 	noted := map[string]int64{}
 
-	// 每日赠送按自然日清零，新一天的额度要一次 first-login（刷额度顺带做）才到账。
+	// 每日赠送按自然日清零，新一天的额度要一次 2.0 daily-check-in（Quota 顺带做）才到账。
 	// 固定 30 分钟的 ticker 会把这一轮排到 00:00–00:29 之间的任意时刻，那之前池子里
 	// 每个号都「今天还没有赠送」，请求只能记在永久积分上（上游不报错、照常 200）。
 	// 所以在跨日那一刻补一轮全量刷新：166 个号并发 4 大约 40 秒刷完，空窗从最长
@@ -183,7 +183,7 @@ func background(cfg *config.Config, p *pool.Pool, up *upstream.Client, pl *panel
 		case <-quota.C:
 			refreshQuotas(p, up)
 		case <-daily.C:
-			log.Printf("跨日：刷新全池额度（顺带 first-login 领新一天的每日赠送）")
+			log.Printf("跨日：刷新全池额度（顺带 first-login + daily-check-in 领新一天每日赠送）")
 			refreshQuotas(p, up)
 			daily.Reset(untilNextDay(20 * time.Second))
 		}
@@ -290,7 +290,7 @@ func refreshQuotas(p *pool.Pool, up *upstream.Client) {
 			prevCycle := a.DailyCycleDate
 			a.SetQuota(q)
 			after := a.AvailablePoints()
-			// Quota 内部已调幂等 first-login：跨日自动刷新每日积分。
+			// Quota 内部已调幂等 first-login + 2.0 daily-check-in：跨日自动刷新每日积分。
 			if q.CycleDate != "" && prevCycle != "" && q.CycleDate != prevCycle {
 				log.Printf("账号 %s 进入新每日周期 %s（每日 %d，已自动签到刷新）", a.Name, q.CycleDate, derefI64(q.DailyQuota))
 			}
