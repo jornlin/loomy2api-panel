@@ -311,6 +311,7 @@ func (p *Panel) requests(w http.ResponseWriter, r *http.Request) {
 		From: from, To: to,
 		Keyword: q.Get("q"),
 		Result:  q.Get("result"),
+		Retried: q.Get("retried"),
 		Model:   q.Get("model"),
 		Account: q.Get("account"),
 	}

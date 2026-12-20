@@ -16,6 +16,17 @@ import (
 	"time"
 )
 
+// Attempt 一次账号尝试的轨迹（换号重试记录）：哪把号、上游回了什么、耗时多久。
+// 只记元数据与截断后的错误原因，不写请求/响应正文或凭证。
+type Attempt struct {
+	Account string `json:"account,omitempty"`
+	// Status 上游 HTTP 状态码；0 = 传输/本地错误，499 = 调用方取消。
+	Status int    `json:"status,omitempty"`
+	Kind   string `json:"kind,omitempty"` // 分类（busy/rate_limit/server/client/not_found/quota/session/error/canceled…）
+	Msg    string `json:"msg,omitempty"`
+	Ms     int64  `json:"ms,omitempty"`
+}
+
 // Record 一条请求记录。
 type Record struct {
 	Time       int64  `json:"t"`
@@ -47,6 +58,10 @@ type Record struct {
 	// WastedPoints 被丢弃的回落响应里上游已经扣掉的积分（只在响应带 usage 的
 	// 非流式路径可读；流式早断通常还没产生 usage，记 0）。
 	WastedPoints int64 `json:"wasted_points,omitempty"`
+
+	// Attempts 本次请求实际尝试过的账号次数（换号重试记录）；Trail 是逐次尝试轨迹。
+	Attempts int       `json:"attempts,omitempty"`
+	Trail    []Attempt `json:"trail,omitempty"`
 }
 
 // Ledger 请求台账。
@@ -354,6 +369,7 @@ type RecordFilter struct {
 	To      int64
 	Keyword string
 	Result  string // ok | fail | ""
+	Retried string // "" | "yes"（Attempts>=2）| "no"（Attempts<=1）
 	Model   string
 	Account string
 }
@@ -376,6 +392,16 @@ func (f RecordFilter) Match(r Record) bool {
 			return false
 		}
 	}
+	switch f.Retried {
+	case "yes":
+		if r.Attempts < 2 {
+			return false
+		}
+	case "no":
+		if r.Attempts >= 2 {
+			return false
+		}
+	}
 	if f.Model != "" && r.Model != f.Model {
 		return false
 	}
@@ -387,6 +413,9 @@ func (f RecordFilter) Match(r Record) bool {
 			r.Model, r.ServedModel, r.Account, r.RequestID, r.ClientIP, r.UserAgent, r.Error,
 			fmt.Sprintf("%d", r.Status),
 		}, " "))
+		for _, a := range r.Trail {
+			hay += " " + strings.ToLower(a.Account+" "+a.Kind+" "+a.Msg)
+		}
 		for _, word := range strings.Fields(strings.ToLower(f.Keyword)) {
 			if !strings.Contains(hay, word) {
 				return false

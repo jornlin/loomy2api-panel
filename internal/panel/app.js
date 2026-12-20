@@ -27,7 +27,7 @@ let mdAll = [];
 let mdFilter = { q: '', cap: '', effort: '', promo: '', sort: 'default' };
 let usDim = 'account', usCreditDim = 'account', usSort = 'total';
 let usageData = null;
-let reqFilter = { q: '', outcome: '' };
+let reqFilter = { q: '', outcome: '', retried: '' };
 let reqEntries = [];
 
 const $ = id => document.getElementById(id);
@@ -516,6 +516,7 @@ const ACC_GET = {
 const REQ_GET = {
   time: e => Number(e && e.t || 0),
   status: e => Number(e && e.status || 0),
+  attempts: e => Number(e && e.attempts || 0),
   latency: e => Number(e && e.latency_ms || 0),
   tokens: e => Number(e && e.prompt || 0) + Number(e && e.completion || 0),
   points: e => Number(e && e.points || 0),
@@ -1420,8 +1421,15 @@ function reqMatch(e, f) {
   const ok = Number(e && e.status || 0) >= 200 && Number(e && e.status || 0) < 300;
   if (f.outcome === 'ok' && !ok) return false;
   if (f.outcome === 'fail' && ok) return false;
+  const att = Number(e && e.attempts || 0);
+  if (f.retried === 'yes' && att < 2) return false;
+  if (f.retried === 'no' && att >= 2) return false;
   if (f.q) {
-    const text = [e && e.ip, e && e.ua, e && e.model, e && e.served_model, e && e.account, e && e.rid, e && e.error]
+    let trailText = '';
+    if (Array.isArray(e && e.trail)) {
+      trailText = e.trail.map(a => [a.account, a.kind, a.msg].filter(Boolean).join(' ')).join(' ');
+    }
+    const text = [e && e.ip, e && e.ua, e && e.model, e && e.served_model, e && e.account, e && e.rid, e && e.error, trailText]
       .filter(Boolean).join(' ').toLowerCase();
     for (const kw of f.q.toLowerCase().split(/\s+/).filter(Boolean)) {
       if (!text.includes(kw)) return false;
@@ -1440,7 +1448,8 @@ function requestLogText(e) {
   const ok = Number(e && e.status || 0) >= 200 && Number(e && e.status || 0) < 300;
   const tok = Number(e && e.prompt || 0) + Number(e && e.completion || 0);
   const served = e && e.served_model && e.model_mismatch ? '（实际 ' + e.served_model + '）' : '';
-  return [when, (e && e.status || '—') + (ok ? ' 成功' : ' 失败'), (e && e.model || '—') + served, e && e.account || '—',
+  return [when, (e && e.status || '—') + (ok ? ' 成功' : ' 失败'),
+    (e && e.attempts > 1 ? '尝试 ' + e.attempts + ' 次' : ''), (e && e.model || '—') + served, e && e.account || '—',
     e && e.ip || '—', e && e.ua || '—', fmtMs(e && e.latency_ms), fmtTok(tok) + ' tok',
     e && e.points ? fmtPoints(e.points) + ' 积分' : '',
     e && e.wasted_points ? '白烧 ' + fmtPoints(e.wasted_points) + ' 积分（回落丢弃）' : '',
@@ -1470,6 +1479,9 @@ function renderRequestTable() {
     return '<tr title="' + esc(requestLogText(e)) + '">' +
       '<td class="num">' + esc(when) + '</td>' +
       '<td>' + reqOutcomeTag(e) + '</td>' +
+      '<td class="num">' + (Number(e && e.attempts || 0) > 1
+        ? '<span class="tag warn" title="换号重试 ' + (e.attempts - 1) + ' 次">' + esc(String(e.attempts) + ' 次') + '</span>'
+        : (e && e.attempts ? esc(String(e.attempts)) : '<span class="muted">—</span>')) + '</td>' +
       '<td>' + (e && e.model_mismatch
         ? esc(e.model || '—') + ' <span class="tag warn" title="上游回包 model ≠ 请求 model">→ ' + esc(e.served_model || '?') + '</span>'
         : esc(e && e.model || '—')) + '</td>' +
@@ -1484,7 +1496,7 @@ function renderRequestTable() {
         : (e && e.points ? fmtPoints(e.points) : '<span class="muted">—</span>')) + '</td>' +
       '<td>' + (rid ? '<span class="clip rid" title="' + esc(rid) + '">' + esc(rid) + '</span>' : '<span class="muted">—</span>') + '</td>' +
       '</tr>';
-  }).join('') || '<tr><td colspan="11" class="empty">' +
+  }).join('') || '<tr><td colspan="12" class="empty">' +
       (reqEntries.length ? '没有符合当前筛选条件的请求记录' : '暂无请求记录') + '</td></tr>';
 
   const filtered = list.length !== reqEntries.length;
@@ -1604,6 +1616,10 @@ $('reqQ').oninput = () => {
 };
 $('reqOutcome').onchange = () => {
   reqFilter.outcome = $('reqOutcome').value;
+  renderRequestTable();
+};
+$('reqRetried').onchange = () => {
+  reqFilter.retried = $('reqRetried').value;
   renderRequestTable();
 };
 $('reqLimit').onchange = loadLogs;

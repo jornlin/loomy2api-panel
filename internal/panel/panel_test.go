@@ -466,6 +466,30 @@ func TestRequestsEndpoint(t *testing.T) {
 	if len(records) != 1 {
 		t.Errorf("记录数 %d，期望 1", len(records))
 	}
+
+	// retried=yes 应筛出有换号重试的记录（attempts>=2），retried=no 反之。
+	pl.ledger.Record(usage.Record{
+		Time: time.Now().Unix(), Account: "acc2", Model: "m", Status: 200, Attempts: 2,
+		Trail: []usage.Attempt{{Account: "acc1", Status: 400, Kind: "client"}, {Account: "acc2", Status: 200}},
+	})
+	req = httptest.NewRequest(http.MethodGet, "/panel/api/requests?limit=10&retried=yes", nil)
+	w = httptest.NewRecorder()
+	pl.ServeHTTP(w, req)
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	records, _ = out["records"].([]any)
+	if len(records) != 1 || records[0].(map[string]any)["account"] != "acc2" {
+		t.Fatalf("retried=yes 筛选 = %v", records)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/panel/api/requests?limit=10&retried=no", nil)
+	w = httptest.NewRecorder()
+	pl.ServeHTTP(w, req)
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	records, _ = out["records"].([]any)
+	if len(records) != 1 || records[0].(map[string]any)["account"] != "acc1" {
+		t.Fatalf("retried=no 筛选 = %v", records)
+	}
 }
 
 // TestUnknownPanelPath 未定义路径走 404（而非 500）。

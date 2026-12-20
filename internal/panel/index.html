@@ -1278,6 +1278,11 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
             <option value="ok">成功</option>
             <option value="fail">失败</option>
           </select>
+          <select id="reqRetried" aria-label="按是否换号重试筛选">
+            <option value="">全部重试情况</option>
+            <option value="yes">有换号重试</option>
+            <option value="no">未重试</option>
+          </select>
           <span class="trange" id="reqRange"></span>
           <select id="reqLimit" aria-label="读取条数">
             <option value="100" selected>最近 100 条</option>
@@ -1291,7 +1296,7 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
         <div class="tbl-wrap req-wrap">
           <table class="acc req" data-sortkey="req">
             <thead><tr>
-              <th data-sort="time">时间</th><th data-sort="status">结果</th><th>模型</th><th>账号</th>
+              <th data-sort="time">时间</th><th data-sort="status">结果</th><th class="num" data-sort="attempts" title="尝试次数（含换号重试）">尝试</th><th>模型</th><th>账号</th>
               <th class="num" title="声明数 / 实际调用数：声明了工具却一次没调用 = 客户端眼里这一轮工具停摆">工具</th>
               <th>来源 IP</th><th>User-Agent</th>
               <th class="num" data-sort="latency">耗时</th><th class="num" data-sort="tokens">Token</th><th class="num" data-sort="points">积分</th><th>请求 ID</th>

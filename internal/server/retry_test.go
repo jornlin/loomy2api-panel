@@ -100,8 +100,10 @@ func TestRetryOn502UsesBusyBudget(t *testing.T) {
 	}
 }
 
-// TestClientErrorNoRetry 400 是客户端问题，换号也不会好，只打一次上游。
-func TestClientErrorNoRetry(t *testing.T) {
+// TestClientErrorRetryThenExhaust 400 现在也会换号重试（2026-12-20 起）：
+// 上游偶尔对单号返回「请求有误，请重试」，换号往往就能成功；用基础预算
+// max_retries=1 → 首次 + 1 次换号，两次都 400 后原样回 400。
+func TestClientErrorRetryThenExhaust(t *testing.T) {
 	fs := newFakeUpstream(t, jsonHandler(400, `{"error":{"message":"bad request"}}`))
 	h, _ := newRetryHandler(t, 8, fs.srv.URL, nil)
 
@@ -109,8 +111,65 @@ func TestClientErrorNoRetry(t *testing.T) {
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("状态码 %d，期望 400", w.Code)
 	}
-	if len(fs.seen) != 1 {
-		t.Errorf("上游被调用 %d 次，期望 1 次（客户端错误不换号）", len(fs.seen))
+	if len(fs.seen) != 2 {
+		t.Errorf("上游被调用 %d 次，期望 2 次（首次 + 1 次基础预算换号）", len(fs.seen))
+	}
+}
+
+// TestClientErrorRetrySucceeds 400 首次失败 → 换号成功；请求记录里能看到
+// attempts=2 与逐次轨迹（哪把号 400 → 哪把号 200）。
+func TestClientErrorRetrySucceeds(t *testing.T) {
+	fs := newFakeUpstream(t, jsonHandler(400, `{"error":{"message":"请求有误，请重试"}}`), jsonHandler(200, okJSON))
+	h, _ := newRetryHandler(t, 8, fs.srv.URL, nil)
+
+	w := postChat(t, h)
+	if w.Code != http.StatusOK {
+		t.Fatalf("状态码 %d，期望 200（换号后应成功）；body=%s", w.Code, w.Body.String())
+	}
+	if len(fs.seen) != 2 {
+		t.Fatalf("上游被调用 %d 次，期望 2 次", len(fs.seen))
+	}
+	recs := h.Ledger.Recent(10, usage.RecordFilter{})
+	if len(recs) != 1 {
+		t.Fatalf("台账 %d 条，期望 1 条（最终成功一条）", len(recs))
+	}
+	r := recs[0]
+	if r.Attempts != 2 {
+		t.Errorf("attempts = %d，期望 2", r.Attempts)
+	}
+	if len(r.Trail) != 2 {
+		t.Fatalf("trail 长度 %d，期望 2", len(r.Trail))
+	}
+	if r.Trail[0].Status != 400 || r.Trail[0].Kind != "client" {
+		t.Errorf("trail[0] = %+v，期望 400/client", r.Trail[0])
+	}
+	if r.Trail[1].Status != 200 || r.Trail[1].Account == "" {
+		t.Errorf("trail[1] = %+v，期望 200 且带账号", r.Trail[1])
+	}
+	if r.Trail[0].Account == r.Trail[1].Account {
+		t.Errorf("两次尝试应是不同账号，trail = %+v", r.Trail)
+	}
+}
+
+// TestRetriedFilter 请求记录可按是否换号重试筛选，关键词也命中轨迹里的账号/原因。
+func TestRetriedFilter(t *testing.T) {
+	led := usage.New("", 100)
+	led.Record(usage.Record{Account: "acc-a", Model: "m", Status: 200, Attempts: 1})
+	led.Record(usage.Record{
+		Account: "acc-b", Model: "m", Status: 200, Attempts: 2,
+		Trail: []usage.Attempt{
+			{Account: "acc-a", Status: 400, Kind: "client", Msg: "请求有误，请重试"},
+			{Account: "acc-b", Status: 200},
+		},
+	})
+	if got := led.Recent(10, usage.RecordFilter{Retried: "yes"}); len(got) != 1 || got[0].Account != "acc-b" {
+		t.Fatalf("retried=yes 筛选 = %+v", got)
+	}
+	if got := led.Recent(10, usage.RecordFilter{Retried: "no"}); len(got) != 1 || got[0].Account != "acc-a" {
+		t.Fatalf("retried=no 筛选 = %+v", got)
+	}
+	if got := led.Recent(10, usage.RecordFilter{Keyword: "请求有误"}); len(got) != 1 || got[0].Account != "acc-b" {
+		t.Fatalf("关键词命中轨迹失败 = %+v", got)
 	}
 }
 
