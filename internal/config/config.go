@@ -130,7 +130,8 @@ type Config struct {
 	DefaultModel  string `json:"default_model"`
 	StripPrefix   bool   `json:"strip_model_prefix"`
 	TimeoutSecond int    `json:"timeout_seconds"`
-	MaxRetries    int    `json:"max_retries"`
+	// MaxRetries 普通错误（400/422/业务错误）的换号重试次数（含首次，默认 2）。
+	MaxRetries int `json:"max_retries"`
 	// BusyRetries 上游繁忙 / 5xx / 429 时，在 max_retries 之外额外允许的换号次数。
 	// 这类失败通常几百毫秒就返回，多试几个号代价很小，却能避开大片「上游抖动」。
 	BusyRetries int `json:"busy_retries"`
