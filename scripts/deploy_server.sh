@@ -67,7 +67,13 @@ if [ "$TEST" = 1 ]; then
   run go test ./...
 fi
 
-git fetch -q origin main 2>/dev/null || true
+# 本机可能连不上 github（git fetch 会卡到超时）：给 fetch 加 20s 上限，失败就跳过比对。
+# macOS 没有 timeout(1)，用 perl alarm 兜底。
+if command -v timeout >/dev/null 2>&1; then
+  timeout 20 git fetch -q origin main 2>/dev/null || true
+else
+  ( perl -e 'alarm 20; exec @ARGV' git fetch -q origin main ) 2>/dev/null || true
+fi
 local_head="$(git rev-parse HEAD)"
 remote_head="$(git rev-parse origin/main 2>/dev/null || echo '')"
 if [ "$local_head" != "$remote_head" ]; then
