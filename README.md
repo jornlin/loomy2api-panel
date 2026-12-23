@@ -121,12 +121,16 @@ go build -o loo2api ./cmd/server
 ### 方式二：Docker
 
 ```bash
-docker compose up -d
-docker compose logs -f    # 看首启生成的 api_key
+cp config.example.json config.json     # 按需改 listen / api_key（必做：compose 挂载的就是这份）
+docker compose up -d --build           # auths/、data/、config.json 都挂出来
+docker compose logs -f                 # 看首启生成的 api_key
 ```
 
-> 国内机器拉不到 `docker.io` 时，可用仓库里的 `Dockerfile.mirror`：它把基础镜像换成
-> 镜像站并把 `# syntax` 行去掉，构建命令 `docker build -f Dockerfile.mirror -t loomy2api-panel:latest .`
+面板：`http://127.0.0.1:17890/panel/`，输入 `api_key` 进入（与 `/v1` 同一把钥匙）。
+个人服务端一键部署（本地测试 → 确认已推送 → ssh 拉取重建 → 健康检查）：`scripts/deploy_server.sh`（`--help` 看选项）。
+
+> 国内机器拉不到 `docker.io` 时，用本机 `Dockerfile.local`：它把基础镜像与 apk 源都换成国内镜像
+> （不入库，由 `docker-compose.override.yml` 自动启用；见服务端 `DEPLOY-NOTES.md`）。
 
 ### 客户端接入
 
@@ -208,7 +212,7 @@ curl http://127.0.0.1:17890/v1/responses \
 ## 配置
 
 配置是单个 `config.json`，首次启动自动生成（含随机 `api_key`）。
-所有键也可用环境变量覆盖（`LOOMY_` 前缀，如 `LOOMY_LISTEN`、`LOOMY_PANEL_PASSWORD`）。
+所有键也可用环境变量覆盖（`LOOMY_` 前缀，如 `LOOMY_LISTEN`、`LOOMY_API_KEYS`）。
 完整注释版见 **[config.example.json](config.example.json)**。
 
 | 键 | 默认 | 说明 |

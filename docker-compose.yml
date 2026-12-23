@@ -1,34 +1,15 @@
 services:
   loomy2api:
-    build:
-      context: .
-      args:
-        VERSION: dev
-    image: loomy2api-panel:latest
+    build: .
     container_name: loomy2api-panel
     restart: unless-stopped
-    ports:
-      # 绑定地址由 .env 的 LOOMY_BIND 决定：默认 0.0.0.0（局域网暴露）。
-      # 只在本机使用时改成 127.0.0.1；无论哪种，都必须先设置 API 密钥。
-      - "${LOOMY_BIND:-0.0.0.0}:17890:17890"
     environment:
-      LOOMY_HOST: "0.0.0.0"
-      TZ: Asia/Shanghai
-      # 面板密码（也可写进 config.json 的 panel_password）
-      LOOMY_PANEL_PASSWORD: ${LOOMY_PANEL_PASSWORD:?未设置 LOOMY_PANEL_PASSWORD，请复制 .env.example 为 .env}
-      # 网关密钥，逗号分隔
-      LOOMY_API_KEYS: ${LOOMY_API_KEYS:?未设置 LOOMY_API_KEYS，请复制 .env.example 为 .env}
+      - TZ=Asia/Shanghai
+    ports:
+      - "17890:17890"
     volumes:
-      # config.json / auths / data（状态与台账）全部落在这个卷里
-      - ./data:/data
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:17890/healthz"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
+      - ./auths:/app/auths
+      - ./data:/app/data
+      # api_key（以及其它配置）只认 config.json，面板「配置」页改的就是这一份。
+      # 必须挂出来：不挂的话容器重建就把面板里改过的密钥丢了。宿主机先 cp config.example.json config.json。
+      - ./config.json:/app/config.json
