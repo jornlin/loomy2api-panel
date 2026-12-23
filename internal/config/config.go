@@ -137,14 +137,26 @@ type Config struct {
 	BusyRetries int `json:"busy_retries"`
 	// BusyRetryDelayMS 上游类错误换号前的短退避（毫秒，带 ±50% 抖动）。
 	BusyRetryDelayMS int `json:"busy_retry_delay_ms"`
-	// BusyCooldownSeconds 上游全局繁忙（如 429「模型服务当前繁忙」）时给该账号的
-	// 极短冷却：只为避免并发请求立刻再撞同一个号，不做分钟级账号惩罚。
+	// BusyCooldownSeconds 上游全局繁忙（如 429「模型服务当前繁忙」）的旧口径：
+	// 给该账号的极短冷却。现在主处置是「账号 × 模型」级繁忙冷却
+	// （ModelBusyCooldownSeconds）；仅当它=0（关闭）或请求没带 model 时，
+	// 才退回这个整号短冷却兜底。
 	BusyCooldownSeconds int `json:"busy_cooldown_seconds"`
+	// ModelBusyCooldownSeconds 上游繁忙 429（「模型服务当前繁忙」）的「账号 × 模型」级
+	// 冷却基数（秒）：连续繁忙按 2 的幂有界退避、封顶 ModelBusyCooldownMaxSeconds。
+	// 只对该模型生效，不罚整号；0 = 关闭该机制（退回 BusyCooldownSeconds 全局短冷却）。
+	ModelBusyCooldownSeconds int `json:"model_busy_cooldown_seconds"`
+	// ModelBusyCooldownMaxSeconds 繁忙模型级冷却上限（秒）。
+	ModelBusyCooldownMaxSeconds int `json:"model_busy_cooldown_max_seconds"`
 	// ModelUnavailableCooldownSeconds 上游「该模型服务暂时不可用」时的模型级冷却。
 	ModelUnavailableCooldownSeconds int `json:"model_unavailable_cooldown_seconds"`
 	// 非流式且 max_tokens ≥ 该值时，内部改走流式再聚合：上游对长时间无响应的
 	// 非流式请求约 60s 就回 504，流式同模型能跑几分钟。
 	KeepaliveMinTokens int `json:"keepalive_min_tokens"`
+	// KeepaliveEarlySeconds 非流式聚合请求等待上游首帧超过该秒数时，提前写出 200
+	// 响应头并周期性写空白保活，避免调用方（常见 30s/60s 超时）在 TTFB 前断开连接。
+	// 0 = 关闭早保活（仍等 model 核对通过后才发响应头）。
+	KeepaliveEarlySeconds int `json:"keepalive_early_seconds"`
 
 	CooldownSeconds     int `json:"cooldown_seconds"`
 	SoftRateBaseSeconds int `json:"soft_rate_base_seconds"`
@@ -268,9 +280,12 @@ func Defaults() *Config {
 		BusyRetries:                     6,
 		BusyRetryDelayMS:                250,
 		BusyCooldownSeconds:             3,
+		ModelBusyCooldownSeconds:        5,
+		ModelBusyCooldownMaxSeconds:     60,
 		ModelUnavailableCooldownSeconds: 90,
 
-		KeepaliveMinTokens: 1500,
+		KeepaliveMinTokens:    1500,
+		KeepaliveEarlySeconds: 10,
 
 		CooldownSeconds:     300,
 		SoftRateBaseSeconds: 600,
@@ -376,32 +391,33 @@ func mergeJSON(cfg *Config, raw map[string]any) error {
 }
 
 var envMap = map[string]string{
-	"LOOMY_LISTEN":              "listen",
-	"LOOMY_API_KEYS":            "api_keys",
-	"LOOMY_AUTH_DIR":            "auth_dir",
-	"LOOMY_STATE_FILE":          "state_file",
-	"LOOMY_UPSTREAM":            "upstream",
-	"LOOMY_ACCOUNT_BASE":        "account_base",
-	"LOOMY_WORKSPACE_BASE":      "workspace_base",
-	"LOOMY_AK_ID":               "access_key_id",
-	"LOOMY_AK_SECRET":           "access_key_secret",
-	"LOOMY_LOOMY_VERSION":       "loomy_version",
-	"LOOMY_CLIENT_IDENTITY":     "x_loomy_client",
-	"LOOMY_KERNEL_IDENTITY":     "x_loomy_kernel",
-	"LOOMY_DEVICE_IDENTITY":     "x_loomy_device_id",
-	"LOOMY_PROXY":               "proxy",
-	"LOOMY_DEFAULT_MODEL":       "default_model",
-	"LOOMY_STRATEGY":            "strategy",
-	"LOOMY_PICK_TOP_N":          "pick_top_n",
-	"LOOMY_MAX_INFLIGHT":        "max_inflight_per_account",
-	"LOOMY_STICKY_TTL":          "sticky_ttl_seconds",
-	"LOOMY_BALANCE_FLOOR":       "balance_floor",
-	"LOOMY_LOG_REQUESTS":        "log_requests",
-	"LOOMY_TIMEOUT_SECONDS":     "timeout_seconds",
-	"LOOMY_BUSY_RETRIES":        "busy_retries",
-	"LOOMY_BUSY_RETRY_DELAY_MS": "busy_retry_delay_ms",
-	"LOOMY_BUSY_COOLDOWN":       "busy_cooldown_seconds",
-	"LOOMY_PANEL_OFF":           "", // 占位：不接受
+	"LOOMY_LISTEN":                  "listen",
+	"LOOMY_API_KEYS":                "api_keys",
+	"LOOMY_AUTH_DIR":                "auth_dir",
+	"LOOMY_STATE_FILE":              "state_file",
+	"LOOMY_UPSTREAM":                "upstream",
+	"LOOMY_ACCOUNT_BASE":            "account_base",
+	"LOOMY_WORKSPACE_BASE":          "workspace_base",
+	"LOOMY_AK_ID":                   "access_key_id",
+	"LOOMY_AK_SECRET":               "access_key_secret",
+	"LOOMY_LOOMY_VERSION":           "loomy_version",
+	"LOOMY_CLIENT_IDENTITY":         "x_loomy_client",
+	"LOOMY_KERNEL_IDENTITY":         "x_loomy_kernel",
+	"LOOMY_DEVICE_IDENTITY":         "x_loomy_device_id",
+	"LOOMY_PROXY":                   "proxy",
+	"LOOMY_DEFAULT_MODEL":           "default_model",
+	"LOOMY_STRATEGY":                "strategy",
+	"LOOMY_PICK_TOP_N":              "pick_top_n",
+	"LOOMY_MAX_INFLIGHT":            "max_inflight_per_account",
+	"LOOMY_STICKY_TTL":              "sticky_ttl_seconds",
+	"LOOMY_BALANCE_FLOOR":           "balance_floor",
+	"LOOMY_LOG_REQUESTS":            "log_requests",
+	"LOOMY_TIMEOUT_SECONDS":         "timeout_seconds",
+	"LOOMY_KEEPALIVE_EARLY_SECONDS": "keepalive_early_seconds",
+	"LOOMY_BUSY_RETRIES":            "busy_retries",
+	"LOOMY_BUSY_RETRY_DELAY_MS":     "busy_retry_delay_ms",
+	"LOOMY_BUSY_COOLDOWN":           "busy_cooldown_seconds",
+	"LOOMY_PANEL_OFF":               "", // 占位：不接受
 }
 
 func (c *Config) applyEnv() {
@@ -515,11 +531,26 @@ func (c *Config) normalize() {
 	if c.BusyCooldownSeconds < 0 {
 		c.BusyCooldownSeconds = 0
 	}
+	if c.ModelBusyCooldownSeconds < 0 {
+		c.ModelBusyCooldownSeconds = 0
+	}
+	if c.ModelBusyCooldownMaxSeconds < 0 {
+		c.ModelBusyCooldownMaxSeconds = 0
+	}
+	if c.ModelBusyCooldownMaxSeconds < c.ModelBusyCooldownSeconds {
+		c.ModelBusyCooldownMaxSeconds = c.ModelBusyCooldownSeconds
+	}
 	if c.ModelUnavailableCooldownSeconds < 0 {
 		c.ModelUnavailableCooldownSeconds = 0
 	}
 	if c.TimeoutSecond <= 0 {
 		c.TimeoutSecond = 3600
+	}
+	if c.KeepaliveEarlySeconds < 0 {
+		c.KeepaliveEarlySeconds = 0
+	}
+	if c.KeepaliveEarlySeconds > 120 {
+		c.KeepaliveEarlySeconds = 120
 	}
 	if c.SoftRateMaxSeconds < c.SoftRateBaseSeconds {
 		c.SoftRateMaxSeconds = c.SoftRateBaseSeconds

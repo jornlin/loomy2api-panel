@@ -44,6 +44,11 @@ type Options struct {
 	// BusyCool 上游服务级繁忙（全局 429）时给该账号的极短冷却。
 	// 这类错误与账号无关，长时间冻号会把整个池子打空；0 = 不冷却。
 	BusyCool float64
+	// ModelBusyCool 上游繁忙 429 的「账号 × 模型」级冷却基数（秒）：连续繁忙时按
+	// busyStreak 有界指数退避，封顶 ModelBusyCoolMax；0 = 关闭该机制（退回全局短冷却）。
+	ModelBusyCool float64
+	// ModelBusyCoolMax 繁忙模型级冷却上限（秒）。
+	ModelBusyCoolMax float64
 	// ModelUnavailableCool 上游「该模型暂无 provider」时的模型级冷却时长。
 	ModelUnavailableCool float64
 	// AutoPauseLowQuality 回落率达标的账号自动暂停选号。
@@ -69,6 +74,8 @@ func DefaultOptions() Options {
 		StickyMaxEntries: 2000,
 
 		BusyCool:             3,
+		ModelBusyCool:        5,
+		ModelBusyCoolMax:     60,
 		ModelUnavailableCool: 90,
 
 		SessionProbeSeconds: 120,
@@ -338,7 +345,7 @@ func (p *Pool) Acquire(exclude []string, model string, sessionKey string) (*Acco
 		if name := p.Sticky().Get(sessionKey); name != "" && !skip[name] {
 			if a := p.Get(name); a != nil && a.HealthyForModel(model) && !p.floorBlocked(a, model) {
 				if !opts.PreferDaily || pickTier(a, opts.DailyTailPoints) == 0 || !p.hasBetterDailyTier(a, model, skip) {
-					if a.AcquireInflight(opts.MaxInFlight) {
+					if a.AcquireInflightModel(opts.MaxInFlight, model) {
 						a.Touch()
 						p.bumpSeq(a)
 						return a, nil
@@ -366,7 +373,9 @@ func (p *Pool) Acquire(exclude []string, model string, sessionKey string) (*Acco
 			}
 			// 模型回落冷却与「账号整体冷却」不同：它说明这个号对这个模型就是坏的，
 			// 兜底再试一次只会再交付一次错模型。宁可 503，也不绕开这层保护。
-			if a.ModelCooled(model) {
+			// 但「上游繁忙」的模型级冷却（Busy）是瞬时负载、不是账号坏了：全池无候选时
+			// 允许兜底借用，避免高峰期大量号处于 busy 冷却时直接把池子判空 → 全线 503。
+			if a.ModelCooled(model) && !a.ModelBusyCooled(model) {
 				continue
 			}
 			if p.floorBlocked(a, model) {
@@ -381,10 +390,20 @@ func (p *Pool) Acquire(exclude []string, model string, sessionKey string) (*Acco
 			if (si > 0) != (sj > 0) {
 				return sj > 0
 			}
-			return p.cooldownLeft(fallback[i]) < p.cooldownLeft(fallback[j])
+			// 繁忙冷却的号放最后：它们刚被上游拒绝过，比整体软冷却的更不可靠。
+			bi, bj := fallback[i].ModelBusyCooled(model), fallback[j].ModelBusyCooled(model)
+			if bi != bj {
+				return !bi
+			}
+			li, lj := p.cooldownLeft(fallback[i]), p.cooldownLeft(fallback[j])
+			if bi { // 兜底借用的繁忙号：优先挑离解冻最近的
+				li = maxF(li, fallback[i].ModelCoolLeft(model))
+				lj = maxF(lj, fallback[j].ModelCoolLeft(model))
+			}
+			return li < lj
 		})
 		for _, a := range fallback {
-			if a.AcquireInflight(opts.MaxInFlight) {
+			if a.AcquireInflightModel(opts.MaxInFlight, model) {
 				a.Touch()
 				p.bumpSeq(a)
 				return a, nil
@@ -402,10 +421,34 @@ func (p *Pool) Acquire(exclude []string, model string, sessionKey string) (*Acco
 		candidates = preferDailyTier(candidates, opts.DailyTailPoints)
 	}
 
-	// 在途未满的优先
+	// 在途模型少的优先：同一模型已经压了几个请求的号先让道，把请求摊到别的号上。
+	// 只做一层过滤（最小在途档位），不打破原有积分分层与加权抽签。
+	//
+	// 2026-12-22 实测：高并发时 9 次尝试打的都是不同号，却没有避开已被引用的热点
+	// 号；按模型在途数做最小档位过滤，能把新请求先分给空闲号，减少单号热点与
+	// 429 的集中度。候选只剩 1 个时不打散（保持原语义）。
 	usable := make([]*Account, 0, len(candidates))
 	for _, a := range candidates {
 		usable = append(usable, a)
+	}
+	if len(usable) > 1 {
+		minLoad := usable[0].InflightForModel(model)
+		for _, a := range usable[1:] {
+			if n := a.InflightForModel(model); n < minLoad {
+				minLoad = n
+			}
+		}
+		if minLoad >= 0 {
+			filtered := make([]*Account, 0, len(usable))
+			for _, a := range usable {
+				if a.InflightForModel(model) == minLoad {
+					filtered = append(filtered, a)
+				}
+			}
+			if len(filtered) > 0 {
+				usable = filtered
+			}
+		}
 	}
 
 	var chosen *Account
@@ -433,10 +476,10 @@ func (p *Pool) Acquire(exclude []string, model string, sessionKey string) (*Acco
 		return nil, ErrNoAccount
 	}
 	// 在途名额：选中者满了就换下一个候选（不阻塞）。
-	acquired := chosen.AcquireInflight(opts.MaxInFlight)
+	acquired := chosen.AcquireInflightModel(opts.MaxInFlight, model)
 	if !acquired {
 		for _, a := range shuffleCopy(usable) {
-			if a != chosen && a.HealthyForModel(model) && a.AcquireInflight(opts.MaxInFlight) {
+			if a != chosen && a.HealthyForModel(model) && a.AcquireInflightModel(opts.MaxInFlight, model) {
 				chosen = a
 				acquired = true
 				break
@@ -484,9 +527,17 @@ func (p *Pool) persistAccount(a *Account) {
 }
 
 // Release 释放一个在途名额（必须与 Acquire 成对，defer 里调）。
+// 不知道模型：扣总数并退化为清掉任意一条在途模型计数（见 Account.ReleaseInflight）。
 func (p *Pool) Release(a *Account) {
 	if a != nil {
 		a.ReleaseInflight()
+	}
+}
+
+// ReleaseModel 释放一个在途名额并扣掉该模型对应的在途计数（新入口，推荐）。
+func (p *Pool) ReleaseModel(a *Account, model string) {
+	if a != nil {
+		a.ReleaseInflightModel(model)
 	}
 }
 
@@ -496,6 +547,7 @@ func (p *Pool) ReportSuccess(a *Account, sessionKey, model string, points int64)
 		return
 	}
 	a.NoteSuccess()
+	a.ClearModelBusy(model)
 	a.Requests++
 	if points > 0 {
 		a.Charge(points)
@@ -620,13 +672,23 @@ func (p *Pool) ReportFailure(a *Account, status int, body, sessionKey, model str
 		// 全池账号在该模型上锁死 10 分钟）。
 		a.CoolModel(model, opts.ModelUnavailableCool, "上游模型暂不可用")
 	case FaultUpstreamBusy:
-		// 上游全局繁忙：与账号无关。只做极短冷却，防止并发请求瞬间再撞同一个号；
-		// 不做 600s 级软冷却、不累计熔断（否则高并发下整个池子会被冻干 → 全线 503）。
-		if opts.BusyCool > 0 {
+		// 上游繁忙 429（「模型服务当前繁忙」）：不是账号的错，但也不是完全与账号无关 ——
+		// 同一模型下各号的在台次数/相位不同，撞到一批忙号时只需要把刚忙的「账号 × 模型」
+		// 短暂冷却再换下一个号，而不是罚整号（整号冻结 600s 会把全池账号冻干 → 全线 503）。
+		//
+		// 2026-12-22 实测：单次失败请求连撞 9 个忙号（约 2.3s）后 429 退出。模型级忙冷却用
+		// 「连续命中指数退避、封顶 ModelBusyCoolMax」把刚忙的「号 × 模型」暂时移出选号，
+		// 等上游负载回落再放回；该账号仍可正常接其它模型。
+		if opts.ModelBusyCool > 0 && model != "" {
+			a.CoolModelBusy(model, opts.ModelBusyCool, opts.ModelBusyCoolMax, truncate(body, 120))
+		} else if opts.BusyCool > 0 {
+			// 兼容路径：没启用模型级繁忙冷却（或请求没带 model）时，退回整号极短冷却。
 			a.Cool(opts.BusyCool, CoolSoft, truncate(body, 120))
 		}
 	case FaultRateLimit:
 		a.CoolSoft(opts.SoftRateBase, opts.SoftRateMax, truncate(body, 120), ResetAtFromBody(body))
+		// 备注：此刻「账号整体」软冷却，其它模型也一并暂停 —— 429 非繁忙类是否账号级
+		// 仍有争议（2026-12-22 这一天没有出现非繁忙 429），保持现状不动。
 	case FaultSession:
 		// 登录态失效：Loomy 没有 refresh token，只能重新登录。
 		//
@@ -701,6 +763,7 @@ func (p *Pool) Overview() map[string]any {
 	var dailyUsable int
 	var requests, points, failures int64
 	var modelChecks, modelMismatches int64
+	var modelBusyLocked int
 	for _, a := range all {
 		if !a.Enabled {
 			disabled++
@@ -733,6 +796,9 @@ func (p *Pool) Overview() map[string]any {
 		}
 		permBurned += a.PermBurnedToday()
 		dailyConsumed += a.DailyConsumed()
+		if a.HasBusyModelCool() {
+			modelBusyLocked++
+		}
 	}
 	out := map[string]any{
 		"total":       len(all),
@@ -752,6 +818,8 @@ func (p *Pool) Overview() map[string]any {
 		"daily_left":            dailyLeft,
 		"daily_consumed_today":  dailyConsumed,
 		"perm_burned_today":     permBurned,
+		// 处于「上游繁忙 429」模型级冷却的账号数（瞬时负载指标；与 cooling 的整号冷却不同）。
+		"model_busy_accounts": modelBusyLocked,
 	}
 	if availableKnown {
 		out["available_points"] = totalAvailable
@@ -804,6 +872,10 @@ func (p *Pool) stateSnapshot() map[string]any {
 		// 对这个模型有问题」忘掉。
 		if mc := a.ModelCooldownsSnapshot(); len(mc) > 0 {
 			m["modelCool"] = mc
+		}
+		// 连续繁忙次数同样落盘：重启后退避进度（5s → 10s → 20s…）不该从 1 重新开始。
+		if bs := a.BusyStreakSnapshot(); len(bs) > 0 {
+			m["busyStreak"] = bs
 		}
 		accounts[a.Name] = m
 	}
@@ -920,9 +992,17 @@ func (p *Pool) ApplyState() {
 					Until:  numOf(m["until"]),
 					Reason: strOf(m["reason"]),
 					Hits:   int(numOf(m["hits"])),
+					Busy:   toBool(m["busy"]),
 				}
 			}
 			a.RestoreModelCooldowns(cools)
+		}
+		if raw, ok := st["busyStreak"].(map[string]any); ok && len(raw) > 0 {
+			streaks := make(map[string]int, len(raw))
+			for model, v := range raw {
+				streaks[model] = int(numOf(v))
+			}
+			a.RestoreBusyStreaks(streaks)
 		}
 	}
 }

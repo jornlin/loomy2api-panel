@@ -654,9 +654,12 @@ function modelLocksHtml(cooldowns, now) {
   if (!entries.length) return '';
   return '<div class="rate-limits">' + entries.map(([model, v]) => {
     const until = now + Number(v.seconds_left) * 1000;
-    const title = model + '\n模型级限流' + (v.reason ? '\n原因：' + v.reason : '') +
+    const isBusy = !!(v.busy);
+    const title = model + (isBusy ? '\n上游繁忙 429 冷却（该号 × 该模型）' : '\n模型级限流') +
+      (v.busy_streak ? '\n连续繁忙 × ' + v.busy_streak + '（下次冷却加倍）' : '') +
+      (v.reason ? '\n原因：' + v.reason : '') +
       '\n预计恢复：' + fmtLocalDateTime(until) + '（剩余 ' + dur(v.seconds_left) + '）';
-    return '<div class="rate-limit" title="' + esc(title) + '"><b>' + esc(model) +
+    return '<div class="rate-limit' + (isBusy ? ' model-unavailable' : '') + '" title="' + esc(title) + '"><b>' + esc(model) +
       '</b><span>' + esc('剩余 ' + dur(v.seconds_left)) + '</span></div>';
   }).join('') + '</div>';
 }
@@ -775,7 +778,7 @@ function renderAccounts(list) {
 
 // 模型锁池：账号池回答「哪些号不能用」，这张表回答「哪些模型不能用、还要锁多久」。
 // 数据来自 /overview 的 model_locks（pool.ModelLockView，Loomy 单域版），无锁时为 null。
-const ML_STATE = { locked: ['bad', '全池锁定'], starved: ['warn', '此刻无号'], partial: ['ok', '部分限流'] };
+const ML_STATE = { locked: ['bad', '全池锁定'], starved: ['warn', '此刻无号'], busy: ['warn', '上游繁忙'], partial: ['ok', '部分限流'] };
 function renderModelLocks(rows) {
   const tb = $('mlBody');
   const list = Array.isArray(rows) ? rows : [];
@@ -792,7 +795,7 @@ function renderModelLocks(rows) {
     return '<tr><td class="num">' + esc(r.model) + '</td>' +
       '<td><span class="tag ' + cls + '">' + esc(label) + '</span></td>' +
       '<td class="num">' + (r.servable || 0) + ' / ' + (r.total || 0) + '</td>' +
-      '<td class="num">' + (r.locked || 0) + '</td>' +
+      '<td class="num" title="' + esc(r.busy ? '其中 ' + r.busy + ' 个是上游繁忙 429 冷却（瞬时负载，会自愈）' : '') + '">' + (r.locked || 0) + (r.busy ? ' <span class="muted">(繁忙 ' + r.busy + ')</span>' : '') + '</td>' +
       '<td class="num">' + esc(r.unlock_at ? fmtLocalDateTime(r.unlock_at * 1000) + '（' + dur((r.unlock_at * 1000 - now) / 1000) + '）' : '—') + '</td>' +
       '<td class="num">' + esc(r.fully_unlock_at ? fmtLocalDateTime(r.fully_unlock_at * 1000) : '—') + '</td>' +
       '<td class="clip" title="' + esc(r.reason || '') + '">' + esc(r.reason || '—') + '</td></tr>';
@@ -1438,8 +1441,9 @@ function reqMatch(e, f) {
   return true;
 }
 function reqOutcomeTag(e) {
-  const ok = Number(e && e.status || 0) >= 200 && Number(e && e.status || 0) < 300;
-  const label = ok ? '成功' : 'HTTP ' + (e && e.status || '—');
+  const st = Number(e && e.status || 0);
+  const ok = st >= 200 && st < 300;
+  const label = ok ? '成功' : (st === 499 ? '调用方断开' : 'HTTP ' + (e && e.status || '—'));
   const cls = ok ? 'ok' : 'bad';
   return '<span class="tag ' + cls + '" title="' + esc(e && e.error || '') + '">' + esc(String(e && e.status || '—') + ' ' + label) + '</span>';
 }
@@ -1651,11 +1655,13 @@ const CFG_MAP = {
   daily_tail_points: 'daily_tail_points',
   new_account_invite_code: 'new_account_invite_code',
   keepalive_min_tokens: 'keepalive_min_tokens',
+  keepalive_early_seconds: 'keepalive_early_seconds',
   soft_rate_base_seconds: 'soft_rate_base_seconds', soft_rate_max_seconds: 'soft_rate_max_seconds',
   cooldown_seconds: 'cooldown_seconds', not_found_cooldown_seconds: 'not_found_cooldown_seconds',
   breaker_threshold: 'breaker_threshold',
   breaker_cooldown_seconds: 'breaker_cooldown_seconds',
   breaker_cooldown_max_seconds: 'breaker_cooldown_max_seconds',
+  model_busy_cooldown_seconds: 'model_busy_cooldown_seconds', model_busy_cooldown_max_seconds: 'model_busy_cooldown_max_seconds',
   timeout_seconds: 'timeout_seconds', max_retries: 'max_retries',
   model_mismatch_cooldown_seconds: 'model_mismatch_cooldown_seconds',
   model_mismatch_retries: 'model_mismatch_retries',
@@ -1675,8 +1681,10 @@ const CFG_MAP = {
 const NUM_FIELDS = ['pick_top_n', 'max_inflight_per_account', 'balance_floor', 'sticky_ttl_seconds',
   'sticky_max_entries', 'quota_refresh_minutes', 'session_renew_before_days',
   'session_probe_seconds', 'session_drop_hits', 'daily_tail_points', 'keepalive_min_tokens',
+  'keepalive_early_seconds',
   'soft_rate_base_seconds', 'soft_rate_max_seconds', 'cooldown_seconds', 'not_found_cooldown_seconds',
   'breaker_threshold', 'breaker_cooldown_seconds', 'breaker_cooldown_max_seconds',
+  'model_busy_cooldown_seconds', 'model_busy_cooldown_max_seconds',
   'timeout_seconds', 'max_retries', 'usage_max_entries',
   'model_mismatch_cooldown_seconds', 'model_mismatch_retries',
   'model_mismatch_block_after', 'model_mismatch_block_seconds',

@@ -924,6 +924,8 @@ func poolOptions(cfg *config.Config) pool.Options {
 
 		ModelMismatchRetries: cfg.ModelMismatchRetries,
 		BusyCool:             float64(cfg.BusyCooldownSeconds),
+		ModelBusyCool:        float64(cfg.ModelBusyCooldownSeconds),
+		ModelBusyCoolMax:     float64(cfg.ModelBusyCooldownMaxSeconds),
 		ModelUnavailableCool: float64(cfg.ModelUnavailableCooldownSeconds),
 		AutoPauseLowQuality:  cfg.AutoPauseLowQuality,
 		QualityFallbackMin:   cfg.QualityFallbackMin,

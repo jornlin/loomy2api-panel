@@ -159,6 +159,7 @@ func (h *Handler) metrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(&b, "loomy2api_points_used_total %v\n", ov["points_used"])
 	fmt.Fprintf(&b, "loomy2api_model_checks_total %v\n", ov["model_checks"])
 	fmt.Fprintf(&b, "loomy2api_model_mismatch_total %v\n", ov["model_mismatches"])
+	fmt.Fprintf(&b, "loomy2api_model_busy_accounts %v\n", ov["model_busy_accounts"])
 
 	if w24 := h.Ledger.Summary(map[string]int64{"24h": 86400})["24h"]; w24 != nil {
 		fmt.Fprintf(&b, "loomy2api_requests_24h %d\n", w24.Total)
@@ -405,7 +406,7 @@ func (h *Handler) chatOnce(w http.ResponseWriter, r *http.Request, req map[strin
 		opts := h.Pool.Options()
 		resp, err := h.Upstream.Do(r.Context(), http.MethodPost, "chat/completions", acc.Session, req, extra)
 		if err != nil {
-			h.Pool.Release(acc)
+			h.Pool.ReleaseModel(acc, model)
 			h.Pool.ReportFailure(acc, 0, err.Error(), skey, model)
 			trace.finishAttempt(0, errKindOf(err), err.Error())
 			lastStatus, lastBody = http.StatusBadGateway, err.Error()
@@ -417,7 +418,7 @@ func (h *Handler) chatOnce(w http.ResponseWriter, r *http.Request, req map[strin
 			continue
 		}
 		body := resp.BodyText()
-		h.Pool.Release(acc)
+		h.Pool.ReleaseModel(acc, model)
 		if resp.Status == http.StatusOK {
 			var obj map[string]any
 			usageObj := map[string]any{}
@@ -502,9 +503,15 @@ func (h *Handler) chatAggregated(w http.ResponseWriter, r *http.Request, req map
 	sreq := cloneMap(req)
 	sreq["stream"] = true
 
-	// 200 + chunked 与保活要等「第一个账号的 model 核对通过」之后再发：
+	// 200 + chunked 与保活默认要等「第一个账号的 model 核对通过」之后再发：
 	// 否则模型回落时响应头已经写死 200，只能把错误塞进 200 的 body，
 	// 客户端会把一次失败当成功。核对通过后照旧周期性写空白，绕开反代 504。
+	//
+	// 例外是「早保活」：上游首帧（TTFB）常超过调用方自己的 HTTP 超时（实测
+	// 30s/60s 就断开，日志里表现为 502 + context canceled，此时换号也送不回去）。
+	// 所以等待首帧超过 keepalive_early_seconds 就先写 200 头 + 空白把连接挂住；
+	// 首帧到达后照常核对 model 并换号重试，最终失败时沿用「200 body 里写错误
+	// 对象」的既有约定。快失败（阈值前就出结果）仍保持原来的 502 语义。
 	stopKeepalive := make(chan struct{})
 	done := make(chan struct{})
 	var keepaliveWG sync.WaitGroup
@@ -514,8 +521,8 @@ func (h *Handler) chatAggregated(w http.ResponseWriter, r *http.Request, req map
 			close(stopKeepalive)
 			close(done)
 		})
-		// 等保活协程真正退出：否则它可能正卡在 WriteString，和最终 body
-		// 并发写同一个 ResponseWriter。
+		// 等保活协程（含早保活定时器）真正退出：否则它可能正卡在 WriteString，
+		// 和最终 body 并发写同一个 ResponseWriter。
 		keepaliveWG.Wait()
 	}
 	var readyOnce sync.Once
@@ -553,10 +560,30 @@ func (h *Handler) chatAggregated(w http.ResponseWriter, r *http.Request, req map
 			}
 		})
 	}
+
+	// 早保活：首帧迟迟不来时先把 200 头与空白保活发出去。
+	// 这个协程算 keepaliveWG 的一员：stop() 会等它退出，之后读 wroteHeader
+	// 不再有并发写；它调用 ready() 时自身计数仍 >0，Add 不会撞上 Wait。
+	if early := h.keepaliveEarly(); early > 0 {
+		keepaliveWG.Add(1)
+		earlyTimer := time.NewTimer(early)
+		go func() {
+			defer keepaliveWG.Done()
+			defer earlyTimer.Stop()
+			select {
+			case <-earlyTimer.C:
+				ready("")
+			case <-stopKeepalive:
+			case <-done:
+			}
+		}()
+	}
 	defer stop()
 
 	obj, status, err := h.collectStreamReady(r.Context(), sreq, model, skey, extra, ready)
 	if err != nil {
+		// 先停保活/早保活并等协程退出：之后 wroteHeader 不再变化，也没人再写 w。
+		stop()
 		if status == 0 {
 			status = http.StatusBadGateway
 		}
@@ -570,9 +597,6 @@ func (h *Handler) chatAggregated(w http.ResponseWriter, r *http.Request, req map
 			h.fail(w, r, "chat", model, nil, status, err.Error(), started)
 			return
 		}
-		// 先停保活再写最终 body：两边并发写同一个 ResponseWriter 会把字节
-		// 交错进 JSON（net/http 的 ResponseWriter 不保证并发安全）。
-		stop()
 		h.noteFail(r, "chat", model, nil, status, err.Error(), started)
 		writeJSON(w, map[string]any{"error": map[string]any{
 			"message": err.Error(), "type": "upstream_error", "code": status,
@@ -584,6 +608,14 @@ func (h *Handler) chatAggregated(w http.ResponseWriter, r *http.Request, req map
 	h.logCall(nil, model, 200, time.Since(started), "流式聚合（长任务）")
 	buf, _ := json.Marshal(obj)
 	_, _ = w.Write(buf)
+}
+
+// keepaliveEarly 早保活阈值（0 = 关闭）。
+func (h *Handler) keepaliveEarly() time.Duration {
+	if h.Cfg == nil || h.Cfg.KeepaliveEarlySeconds <= 0 {
+		return 0
+	}
+	return time.Duration(h.Cfg.KeepaliveEarlySeconds) * time.Second
 }
 
 // collectStream 用流式调上游并把 SSE 聚合成一条非流式响应。
@@ -623,7 +655,7 @@ func (h *Handler) collectStreamReady(ctx context.Context, req map[string]any, mo
 
 		resp, err := h.Upstream.Do(ctx, http.MethodPost, "chat/completions", acc.Session, upReq, extra)
 		if err != nil {
-			h.Pool.Release(acc)
+			h.Pool.ReleaseModel(acc, model)
 			h.Pool.ReportFailure(acc, 0, err.Error(), skey, model)
 			trace.finishAttempt(0, errKindOf(err), err.Error())
 			lastErr = err
@@ -635,7 +667,7 @@ func (h *Handler) collectStreamReady(ctx context.Context, req map[string]any, mo
 		}
 		if resp.Status != http.StatusOK {
 			body := resp.BodyText()
-			h.Pool.Release(acc)
+			h.Pool.ReleaseModel(acc, model)
 			status = resp.Status
 			fault := pool.Classify(resp.Status, body)
 			trace.finishAttempt(resp.Status, faultKind(fault), body)
@@ -658,7 +690,7 @@ func (h *Handler) collectStreamReady(ctx context.Context, req map[string]any, mo
 		pk := peekSSEModel(sc, 3)
 		if pk.err != nil && len(pk.frames) == 0 {
 			_ = resp.Body.Close()
-			h.Pool.Release(acc)
+			h.Pool.ReleaseModel(acc, model)
 			status = http.StatusBadGateway
 			trace.finishAttempt(http.StatusBadGateway, errKindOf(pk.err), pk.err.Error())
 			lastErr = pk.err
@@ -672,7 +704,7 @@ func (h *Handler) collectStreamReady(ctx context.Context, req map[string]any, mo
 		mismatch, global := h.modelGuard(acc, model, served, "chat", skey)
 		if mismatch && h.Cfg != nil && h.Cfg.StrictModelMatch {
 			_ = resp.Body.Close()
-			h.Pool.Release(acc)
+			h.Pool.ReleaseModel(acc, model)
 			status = http.StatusBadGateway
 			trace.finishAttempt(http.StatusBadGateway, "model_mismatch", "上游把模型 "+model+" 换成了 "+served)
 			lastErr = &modelMismatchError{requested: model, served: served}
@@ -705,7 +737,7 @@ func (h *Handler) collectStreamReady(ctx context.Context, req map[string]any, mo
 			}
 		}
 		_ = resp.Body.Close()
-		h.Pool.Release(acc)
+		h.Pool.ReleaseModel(acc, model)
 		out := agg.Result(model)
 		pts, prompt, completion, reasoning := usageParts(agg.Usage())
 		trace.finishAttempt(http.StatusOK, "", "")
@@ -755,7 +787,7 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 		trace.beginAccount(acc)
 		resp, err := h.Upstream.Do(r.Context(), http.MethodPost, "chat/completions", acc.Session, req, extra)
 		if err != nil {
-			h.Pool.Release(acc)
+			h.Pool.ReleaseModel(acc, model)
 			h.Pool.ReportFailure(acc, 0, err.Error(), skey, model)
 			trace.finishAttempt(0, errKindOf(err), err.Error())
 			lastStatus, lastBody = http.StatusBadGateway, err.Error()
@@ -773,7 +805,7 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 			pk := peekSSEModel(st, 3)
 			if pk.err != nil && len(pk.frames) == 0 {
 				_ = resp.Body.Close()
-				h.Pool.Release(acc)
+				h.Pool.ReleaseModel(acc, model)
 				h.Pool.ReportFailure(acc, 0, pk.err.Error(), skey, model)
 				trace.finishAttempt(http.StatusBadGateway, errKindOf(pk.err), pk.err.Error())
 				lastStatus, lastBody = http.StatusBadGateway, pk.err.Error()
@@ -786,7 +818,7 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 			mm, global := h.modelGuard(acc, model, pk.model, "chat", skey)
 			if mm && h.Cfg != nil && h.Cfg.StrictModelMatch {
 				_ = resp.Body.Close()
-				h.Pool.Release(acc)
+				h.Pool.ReleaseModel(acc, model)
 				lastStatus, lastBody = http.StatusBadGateway, modelMismatchJSON(model, pk.model)
 				trace.finishAttempt(http.StatusBadGateway, "model_mismatch", "上游把模型 "+model+" 换成了 "+pk.model)
 				h.logCall(acc, model, http.StatusBadGateway, time.Since(started), "模型回落，丢弃并换号")
@@ -802,7 +834,7 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 			break
 		}
 		body := resp.BodyText()
-		h.Pool.Release(acc)
+		h.Pool.ReleaseModel(acc, model)
 		lastStatus, lastBody = resp.Status, body
 		fault := pool.Classify(resp.Status, body)
 		trace.finishAttempt(resp.Status, faultKind(fault), body)
@@ -824,7 +856,7 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 		h.fail(w, r, "chat", model, lastAcc, lastStatus, lastBody, started)
 		return
 	}
-	defer h.Pool.Release(lastAcc)
+	defer h.Pool.ReleaseModel(lastAcc, model)
 	defer lastResp.Body.Close()
 
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
@@ -989,7 +1021,7 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 		trace.beginAccount(a)
 		rs, err := h.Upstream.Do(r.Context(), http.MethodPost, "chat/completions", a.Session, sreq, extra)
 		if err != nil {
-			h.Pool.Release(a)
+			h.Pool.ReleaseModel(a, model)
 			h.Pool.ReportFailure(a, 0, err.Error(), skey, model)
 			trace.finishAttempt(0, errKindOf(err), err.Error())
 			lastStatus, lastBody = http.StatusBadGateway, err.Error()
@@ -1004,7 +1036,7 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 			pk := peekSSEModel(st, 3)
 			if pk.err != nil && len(pk.frames) == 0 {
 				_ = rs.Body.Close()
-				h.Pool.Release(a)
+				h.Pool.ReleaseModel(a, model)
 				h.Pool.ReportFailure(a, 0, pk.err.Error(), skey, model)
 				trace.finishAttempt(http.StatusBadGateway, errKindOf(pk.err), pk.err.Error())
 				lastStatus, lastBody = http.StatusBadGateway, pk.err.Error()
@@ -1017,7 +1049,7 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 			mm, global := h.modelGuard(a, model, pk.model, "responses", skey)
 			if mm && h.Cfg != nil && h.Cfg.StrictModelMatch {
 				_ = rs.Body.Close()
-				h.Pool.Release(a)
+				h.Pool.ReleaseModel(a, model)
 				lastStatus, lastBody = http.StatusBadGateway, modelMismatchJSON(model, pk.model)
 				trace.finishAttempt(http.StatusBadGateway, "model_mismatch", "上游把模型 "+model+" 换成了 "+pk.model)
 				h.logCall(a, model, http.StatusBadGateway, time.Since(started), "模型回落，丢弃并换号")
@@ -1033,7 +1065,7 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 			break
 		}
 		body := rs.BodyText()
-		h.Pool.Release(a)
+		h.Pool.ReleaseModel(a, model)
 		lastStatus, lastBody = rs.Status, body
 		fault := pool.Classify(rs.Status, body)
 		trace.finishAttempt(rs.Status, faultKind(fault), body)
@@ -1054,7 +1086,7 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 		h.fail(w, r, "responses", model, acc, lastStatus, lastBody, started)
 		return
 	}
-	defer h.Pool.Release(acc)
+	defer h.Pool.ReleaseModel(acc, model)
 	defer resp.Body.Close()
 
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
@@ -1209,7 +1241,7 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 		trace.beginAccount(a)
 		rs, err := h.Upstream.Do(r.Context(), http.MethodPost, "chat/completions", a.Session, sreq, extra)
 		if err != nil {
-			h.Pool.Release(a)
+			h.Pool.ReleaseModel(a, model)
 			h.Pool.ReportFailure(a, 0, err.Error(), skey, model)
 			trace.finishAttempt(0, errKindOf(err), err.Error())
 			lastStatus, lastBody = http.StatusBadGateway, err.Error()
@@ -1224,7 +1256,7 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 			pk := peekSSEModel(st, 3)
 			if pk.err != nil && len(pk.frames) == 0 {
 				_ = rs.Body.Close()
-				h.Pool.Release(a)
+				h.Pool.ReleaseModel(a, model)
 				h.Pool.ReportFailure(a, 0, pk.err.Error(), skey, model)
 				trace.finishAttempt(http.StatusBadGateway, errKindOf(pk.err), pk.err.Error())
 				lastStatus, lastBody = http.StatusBadGateway, pk.err.Error()
@@ -1237,7 +1269,7 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 			mm, global := h.modelGuard(a, model, pk.model, "messages", skey)
 			if mm && h.Cfg != nil && h.Cfg.StrictModelMatch {
 				_ = rs.Body.Close()
-				h.Pool.Release(a)
+				h.Pool.ReleaseModel(a, model)
 				lastStatus, lastBody = http.StatusBadGateway, modelMismatchMessage(model, pk.model)
 				trace.finishAttempt(http.StatusBadGateway, "model_mismatch", "上游把模型 "+model+" 换成了 "+pk.model)
 				h.logCall(a, model, http.StatusBadGateway, time.Since(started), "模型回落，丢弃并换号")
@@ -1253,7 +1285,7 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 			break
 		}
 		body := rs.BodyText()
-		h.Pool.Release(a)
+		h.Pool.ReleaseModel(a, model)
 		lastStatus, lastBody = rs.Status, body
 		fault := pool.Classify(rs.Status, body)
 		trace.finishAttempt(rs.Status, faultKind(fault), body)
@@ -1275,7 +1307,7 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 		writeAnthropicErr(w, lastStatus, lastBody)
 		return
 	}
-	defer h.Pool.Release(acc)
+	defer h.Pool.ReleaseModel(acc, model)
 	defer resp.Body.Close()
 
 	if served != "" {
@@ -1378,7 +1410,7 @@ func (h *Handler) passthrough(suffix, kind string) http.HandlerFunc {
 			trace.beginAccount(acc)
 			resp, err := h.Upstream.Do(r.Context(), http.MethodPost, suffix, acc.Session, payload, nil)
 			if err != nil {
-				h.Pool.Release(acc)
+				h.Pool.ReleaseModel(acc, model)
 				h.Pool.ReportFailure(acc, 0, err.Error(), "", model)
 				trace.finishAttempt(0, errKindOf(err), err.Error())
 				lastStatus, lastBody = http.StatusBadGateway, err.Error()
@@ -1389,7 +1421,7 @@ func (h *Handler) passthrough(suffix, kind string) http.HandlerFunc {
 				continue
 			}
 			out := resp.BodyText()
-			h.Pool.Release(acc)
+			h.Pool.ReleaseModel(acc, model)
 			if resp.Status == http.StatusOK {
 				var obj map[string]any
 				usageObj := map[string]any{}
@@ -1651,6 +1683,12 @@ func (h *Handler) noteFail(r *http.Request, kind, model string, acc *pool.Accoun
 	if status == 0 {
 		status = http.StatusBadGateway
 	}
+	// 调用方在等待期间自己断开（客户端 30s/60s 超时）时，别把账记成「上游 502」：
+	// 上游只是慢，换号重试也送不回去。按 nginx 约定记 499（调用方取消）。
+	if status == http.StatusBadGateway && callerGone(r, body) {
+		status = 499
+		body = "调用方已断开（客户端超时或主动取消），未等到上游响应: " + body
+	}
 	name := ""
 	if acc != nil {
 		name = acc.Name
@@ -1663,6 +1701,17 @@ func (h *Handler) noteFail(r *http.Request, kind, model string, acc *pool.Accoun
 	}
 	fillAttemptTrace(r.Context(), &rec)
 	h.record(rec)
+}
+
+// callerGone 这次失败是不是「调用方自己断开 / 超时」造成的：入站请求 ctx 已结束，
+// 且错误文本就是 ctx 取消（不是上游返回的状态码）。
+//
+// Go 的 http.Server 只在入站连接关闭时取消请求 ctx；上游慢/断流不会动它。
+func callerGone(r *http.Request, body string) bool {
+	if r == nil || r.Context().Err() == nil {
+		return false
+	}
+	return strings.Contains(body, "context canceled") || strings.Contains(body, "context deadline exceeded")
 }
 
 // fail 记失败台账并回写上游错误体。

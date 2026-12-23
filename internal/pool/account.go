@@ -27,7 +27,7 @@ import (
 	"github.com/misakano7545/loomy2api-panel/internal/upstream"
 )
 
-// 冷却种类。
+// coolKind 冷却种类。
 const (
 	CoolNone = ""
 	CoolSoft = "soft" // 限流类，有界指数退避
@@ -113,9 +113,19 @@ type runtime struct {
 	breakerRetries int
 
 	modelCool map[string]modelCooldown
+	// busyStreak 该「账号 × 模型」连续被上游繁忙 429 打回的次数（成功即清零）。
+	// 仅在模型级 busy 冷却里用来控制退避，不罚整号。
+	busyStreak map[string]int
+	// busyAt 该「账号 × 模型」最近一次被繁忙 429 打回的墙钟（unix 秒）。
+	// 用于「隔了很久再命中不接着上次的退避进度」的衰减判断（见 busyStreakDecay）。
+	busyAt map[string]float64
 
 	lastUsed float64
 	inflight int
+	// inflightModel 当前在途请求所用的模型（inflightModel[model] = 计数）。
+	// 选号时按「该模型在途数」低者优先，避免高流量时几十个请求同时堆在一个号上
+	// （单号并发会把号放大成上游的热点，也放大了 429 的集中度）。
+	inflightModel map[string]int
 
 	lastError     string
 	dailyConsumed int64
@@ -150,6 +160,10 @@ type modelCooldown struct {
 	Until  float64 `json:"until"`
 	Reason string  `json:"reason"`
 	Hits   int     `json:"hits"`
+	// Busy 是否为「上游繁忙 429」的模型级冷却（相对模型回落/限流而言）。
+	// 用于：兜底借用判断（ModelBusyCooled）、面板/ModelLockView 区分展示、重启恢复。
+	// 旧状态文件没有该键时按 false 处理。
+	Busy bool `json:"busy,omitempty"`
 }
 
 // absorb 把另一份运行态搬过来（runtime 内含互斥锁，只能逐字段复制）。
@@ -167,6 +181,24 @@ func (r *runtime) absorb(src *runtime) {
 		r.modelCool = make(map[string]modelCooldown, len(src.modelCool))
 		for k, v := range src.modelCool {
 			r.modelCool[k] = v
+		}
+	}
+	if len(src.busyStreak) > 0 {
+		r.busyStreak = make(map[string]int, len(src.busyStreak))
+		for k, v := range src.busyStreak {
+			r.busyStreak[k] = v
+		}
+	}
+	if len(src.inflightModel) > 0 {
+		r.inflightModel = make(map[string]int, len(src.inflightModel))
+		for k, v := range src.inflightModel {
+			r.inflightModel[k] = v
+		}
+	}
+	if len(src.busyAt) > 0 {
+		r.busyAt = make(map[string]float64, len(src.busyAt))
+		for k, v := range src.busyAt {
+			r.busyAt[k] = v
 		}
 	}
 	r.lastUsed = src.lastUsed
@@ -360,6 +392,56 @@ func (a *Account) ModelCooled(model string) bool {
 	}
 	if item.Until <= nowF() {
 		delete(a.rt.modelCool, model)
+		return false
+	}
+	return true
+}
+
+// busyStreakDecay 连续繁忙计数的衰减窗口（秒）：两次繁忙间隔超过它就不再累计连续次数。
+const busyStreakDecay = 600.0
+
+// HasBusyModelCool 是否至少有 1 个模型处于「上游繁忙」的模型级冷却（Overview 用）。
+func (a *Account) HasBusyModelCool() bool {
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	n := nowF()
+	for _, mc := range a.rt.modelCool {
+		if mc.Busy && mc.Until > n {
+			return true
+		}
+	}
+	return false
+}
+
+// ModelCoolLeft 该模型冷却还剩多少秒（无冷却返回 0）。
+func (a *Account) ModelCoolLeft(model string) float64 {
+	model = modelCoolKey(model)
+	if model == "" {
+		return 0
+	}
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	item, ok := a.rt.modelCool[model]
+	if !ok {
+		return 0
+	}
+	if d := item.Until - nowF(); d > 0 {
+		return d
+	}
+	return 0
+}
+
+// ModelBusyCooled 该模型是否处于「上游繁忙」的模型级冷却（与模型回落 / 模型限流不同：
+// 繁忙是瞬时的上游负载，不是「这个号对这个模型坏了」，全池无候选时可以被兜底借用）。
+func (a *Account) ModelBusyCooled(model string) bool {
+	model = modelCoolKey(model)
+	if model == "" {
+		return false
+	}
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	item, ok := a.rt.modelCool[model]
+	if !ok || item.Until <= nowF() || !item.Busy {
 		return false
 	}
 	return true
@@ -621,6 +703,142 @@ func (a *Account) CoolModel(model string, seconds float64, reason string) {
 	a.rt.modelCool[model] = item
 }
 
+// CoolModelBusy 上游对该「账号 × 模型」回繁忙 429 时的模型级冷却，返回截止墙钟。
+//
+// 退避：base × 2^(busyStreak-1)，封顶 max。
+//   - 冷却已过期（新一轮忙）：busyStreak++ 后重新起算；
+//   - 仍在冷却中再次命中（并发/同批重试撞到同一忙碌窗口）：不加连续次数、不延长；
+//   - 只做「账号 × 模型」级，不罚整号 —— 这个模型忙，别的模型照用。
+//
+// 与 CoolModel（模型限流/回落）不同，这里用 busyStreak 而不是 softStreak，
+// 且成功一次就归零（ClearModelBusy）。
+func (a *Account) CoolModelBusy(model string, baseSeconds, maxSeconds float64, reason string) float64 {
+	model = modelCoolKey(model)
+	if model == "" {
+		return 0
+	}
+	if baseSeconds < 1 {
+		baseSeconds = 1
+	}
+	if maxSeconds < baseSeconds {
+		maxSeconds = baseSeconds
+	}
+	n := nowF()
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	if a.rt.modelCool == nil {
+		a.rt.modelCool = map[string]modelCooldown{}
+	}
+	if a.rt.busyStreak == nil {
+		a.rt.busyStreak = map[string]int{}
+	}
+	item := a.rt.modelCool[model]
+	if item.Until > n {
+		// 冷却窗口内的重复命中：同一波繁忙的余波，不叠加退避、不延长。
+		return item.Until
+	}
+	// 隔了很久（busyStreakDecay 秒）再命中：不接着上次的退避进度，连续计数从头算。
+	// （否则一天里零星撞几次 429 会把退避积累到 60s 上限，平白冻号一分钟。）
+	if a.rt.busyAt != nil {
+		if t := a.rt.busyAt[model]; t > 0 && n-t > busyStreakDecay {
+			a.rt.busyStreak[model] = 0
+		}
+	}
+	if a.rt.busyAt == nil {
+		a.rt.busyAt = map[string]float64{}
+	}
+	a.rt.busyAt[model] = n
+	a.rt.busyStreak[model]++
+	shift := a.rt.busyStreak[model] - 1
+	if shift > 6 {
+		shift = 6
+	}
+	d := baseSeconds * float64(int64(1)<<uint(shift))
+	if d > maxSeconds {
+		d = maxSeconds
+	}
+	item.Until = n + d
+	item.Busy = true
+	if reason != "" {
+		item.Reason = reason
+	}
+	item.Hits++
+	a.rt.modelCool[model] = item
+	return item.Until
+}
+
+// BusyStreakSnapshot 导出仍有效的连续繁忙计数（用于池状态落盘；重启不丢退避进度）。
+func (a *Account) BusyStreakSnapshot() map[string]int {
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	if len(a.rt.busyStreak) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(a.rt.busyStreak))
+	for k, v := range a.rt.busyStreak {
+		if v > 0 {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// RestoreBusyStreaks 恢复连续繁忙计数（只增不减）。
+func (a *Account) RestoreBusyStreaks(src map[string]int) {
+	if len(src) == 0 {
+		return
+	}
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	if a.rt.busyStreak == nil {
+		a.rt.busyStreak = map[string]int{}
+	}
+	for k, v := range src {
+		k = modelCoolKey(k)
+		if k == "" || v <= 0 {
+			continue
+		}
+		if a.rt.busyStreak[k] < v {
+			a.rt.busyStreak[k] = v
+			if a.rt.busyAt == nil {
+				a.rt.busyAt = map[string]float64{}
+			}
+			a.rt.busyAt[k] = nowF()
+		}
+	}
+}
+
+// BusyStreakFor 该「账号 × 模型」当前连续繁忙次数（面板/测试用）。
+func (a *Account) BusyStreakFor(model string) int {
+	model = modelCoolKey(model)
+	if model == "" {
+		return 0
+	}
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	return a.rt.busyStreak[model]
+}
+
+// ClearModelBusy 该「账号 × 模型」成功一次：连续繁忙计数归零，并撤掉尚未到期的
+// 繁忙冷却（成功就是上游负载已恢复的证据）。模型回落类冷却不在此列，仍由 CoolModel 管。
+func (a *Account) ClearModelBusy(model string) {
+	model = modelCoolKey(model)
+	if model == "" {
+		return
+	}
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	if a.rt.busyStreak != nil {
+		delete(a.rt.busyStreak, model)
+	}
+	if a.rt.busyAt != nil {
+		delete(a.rt.busyAt, model)
+	}
+	if item, ok := a.rt.modelCool[model]; ok && item.Busy {
+		delete(a.rt.modelCool, model)
+	}
+}
+
 // NoteError 记一次「账号自身」的失败，达阈值则熔断（逐次加倍，封顶 cap）。
 func (a *Account) NoteError(threshold int, base, cap float64) bool {
 	if threshold < 1 {
@@ -675,6 +893,8 @@ func (a *Account) ResetCooldowns() {
 	a.rt.breakerFails = 0
 	a.rt.breakerRetries = 0
 	a.rt.modelCool = nil
+	a.rt.busyStreak = nil
+	a.rt.busyAt = nil
 	// 解冻意味着「已恢复正常」，留着解冻前那条错误只会误导。
 	// 登录成功、余额恢复自动解冻也都走这里，所以错误描述随之自动消除。
 	a.rt.lastError = ""
@@ -705,13 +925,71 @@ func (a *Account) AcquireInflight(limit int) bool {
 	return true
 }
 
-// ReleaseInflight 释放在途名额。
-func (a *Account) ReleaseInflight() {
+// AcquireInflightModel 占一个在途名额并记下本次请求的模型。
+func (a *Account) AcquireInflightModel(limit int, model string) bool {
+	if !a.AcquireInflight(limit) {
+		return false
+	}
+	model = modelCoolKey(model)
+	if model != "" {
+		a.rt.mu.Lock()
+		if a.rt.inflightModel == nil {
+			a.rt.inflightModel = map[string]int{}
+		}
+		a.rt.inflightModel[model]++
+		a.rt.mu.Unlock()
+	}
+	return true
+}
+
+// ReleaseInflightModel 释放在途名额（并扣掉对应模型的在途计数）。
+func (a *Account) ReleaseInflightModel(model string) {
+	model = modelCoolKey(model)
 	a.rt.mu.Lock()
-	defer a.rt.mu.Unlock()
 	if a.rt.inflight > 0 {
 		a.rt.inflight--
 	}
+	if model != "" && a.rt.inflightModel != nil {
+		if n := a.rt.inflightModel[model]; n > 0 {
+			if n == 1 {
+				delete(a.rt.inflightModel, model)
+			} else {
+				a.rt.inflightModel[model] = n - 1
+			}
+		}
+	}
+	a.rt.mu.Unlock()
+}
+
+// ReleaseInflight 释放在途名额（不知道模型时的旧入口：扣总数；在途模型计数
+// 在无模型信息时退化为清掉任一条，避免计数泄漏）。
+func (a *Account) ReleaseInflight() {
+	a.rt.mu.Lock()
+	if a.rt.inflight > 0 {
+		a.rt.inflight--
+	}
+	if len(a.rt.inflightModel) > 0 {
+		for k, n := range a.rt.inflightModel {
+			if n <= 1 {
+				delete(a.rt.inflightModel, k)
+			} else {
+				a.rt.inflightModel[k] = n - 1
+			}
+			break
+		}
+	}
+	a.rt.mu.Unlock()
+}
+
+// InflightForModel 该账号当前在途的该模型请求数。
+func (a *Account) InflightForModel(model string) int {
+	model = modelCoolKey(model)
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	if model == "" || a.rt.inflightModel == nil {
+		return 0
+	}
+	return a.rt.inflightModel[model]
 }
 
 // Inflight 当前在途数。
@@ -858,10 +1136,15 @@ func (a *Account) Public() map[string]any {
 	modelCool := map[string]any{}
 	for k, v := range a.rt.modelCool {
 		if v.Until > n {
-			modelCool[k] = map[string]any{
+			item := map[string]any{
 				"seconds_left": round1(v.Until - n),
 				"reason":       v.Reason,
+				"busy":         v.Busy,
 			}
+			if st := a.rt.busyStreak[k]; st > 0 {
+				item["busy_streak"] = st
+			}
+			modelCool[k] = item
 		}
 	}
 	breakerFails := a.rt.breakerFails

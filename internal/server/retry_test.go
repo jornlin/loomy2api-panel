@@ -36,7 +36,9 @@ func newRetryHandler(t *testing.T, n int, upURL string, mutate func(*config.Conf
 		SoftRateBase: 600, SoftRateMax: 7200, NotFoundCool: 60, CooldownFallback: 300,
 		BreakerThreshold: 5, BreakerBase: 60, BreakerMax: 1800,
 		StickyTTL: 0, StickyMaxEntries: 100,
-		BusyCool: float64(cfg.BusyCooldownSeconds), ModelUnavailableCool: 90,
+		BusyCool:      float64(cfg.BusyCooldownSeconds),
+		ModelBusyCool: float64(cfg.ModelBusyCooldownSeconds), ModelBusyCoolMax: float64(cfg.ModelBusyCooldownMaxSeconds),
+		ModelUnavailableCool: 90,
 	})
 	expire := time.Now().Add(7 * 24 * time.Hour).Unix()
 	bal := int64(1000)

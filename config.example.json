@@ -62,7 +62,11 @@
   "busy_retry_delay_ms": 250,
   "_busy_retry_delay_ms": "上游类错误换号前的短退避（毫秒，带 ±50% 抖动）；0 = 不等待",
   "busy_cooldown_seconds": 3,
-  "_busy_cooldown_seconds": "上游全局繁忙（如 429「模型服务当前繁忙」）时给该账号的极短冷却。这类错误与账号无关，旧实现按 600s 软冷却会把号池快速冻干、随后全线 503",
+  "_busy_cooldown_seconds": "旧口径：上游全局繁忙时给该账号的极短冷却（保留作兜底，仅 model_busy_cooldown_seconds=0 或请求无 model 时生效）",
+  "model_busy_cooldown_seconds": 5,
+  "_model_busy_cooldown_seconds": "429「模型服务当前繁忙」的「账号×模型」级冷却基数（秒）：升级为主处置，只锁该号对该模型，连续繁忙指数加倍，不罚整号；0 = 关闭该机制",
+  "model_busy_cooldown_max_seconds": 60,
+  "_model_busy_cooldown_max_seconds": "上游繁忙模型级冷却上限（秒）",
   "model_unavailable_cooldown_seconds": 90,
   "_model_unavailable_cooldown_seconds": "上游「该模型服务暂时不可用 / no_provider_error」时的模型级冷却（只锁该模型，不罚账号）",
 

@@ -12,9 +12,10 @@ import (
 // ModelLockRow 一个被锁模型的全池聚合。
 type ModelLockRow struct {
 	Model    string `json:"model"`
-	State    string `json:"state"` // partial 部分限流 / locked 全池锁定 / starved 此刻无号
+	State    string `json:"state"` // partial 部分限流 / busy 全池上游繁忙 / locked 全池锁定 / starved 此刻无号
 	Total    int    `json:"total"` // 参与选号的账号数（非禁用、非暂停、有登录态）
 	Locked   int    `json:"locked"`
+	Busy     int    `json:"busy"`      // 其中因「上游繁忙 429」被锁的账号数（瞬时负载，非账号故障）
 	Servable int    `json:"servable"`  // 此刻还能服务该模型的账号数
 	UnlockAt int64  `json:"unlock_at"` // 最早解锁（unix 秒）
 	FullyAt  int64  `json:"fully_unlock_at"`
@@ -28,6 +29,7 @@ func (p *Pool) ModelLockView() []ModelLockRow {
 
 	type agg struct {
 		locked   int
+		busy     int
 		untilMin float64
 		untilMax float64
 		reason   string
@@ -52,6 +54,9 @@ func (p *Pool) ModelLockView() []ModelLockRow {
 				rows[model] = r
 			}
 			r.locked++
+			if mc.Busy {
+				r.busy++
+			}
 			if mc.Until < r.untilMin {
 				r.untilMin = mc.Until
 				r.reason = mc.Reason
@@ -72,6 +77,7 @@ func (p *Pool) ModelLockView() []ModelLockRow {
 			Model:    r.model,
 			Total:    routable,
 			Locked:   r.locked,
+			Busy:     r.busy,
 			UnlockAt: int64(r.untilMin),
 			FullyAt:  int64(r.untilMax),
 			Reason:   r.reason,
@@ -89,13 +95,16 @@ func (p *Pool) ModelLockView() []ModelLockRow {
 			row.State = "partial"
 		case row.Total == 0:
 			row.State = "starved"
+		case row.Busy == row.Locked:
+			// 全池被锁且全是「上游繁忙 429」：上游拥堵，不是账号/模型坏了。
+			row.State = "busy"
 		default:
 			row.State = "locked"
 		}
 		out = append(out, row)
 	}
-	// 全池锁定 → 无号 → 部分限流；同级按最早解锁排。
-	order := map[string]int{"locked": 0, "starved": 1, "partial": 2}
+	// 全池锁定 → 无号 → 全池繁忙 → 部分限流；同级按最早解锁排。
+	order := map[string]int{"locked": 0, "starved": 1, "busy": 2, "partial": 3}
 	sort.SliceStable(out, func(i, j int) bool {
 		if order[out[i].State] != order[out[j].State] {
 			return order[out[i].State] < order[out[j].State]
