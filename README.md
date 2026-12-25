@@ -241,11 +241,11 @@ curl http://127.0.0.1:17890/v1/responses \
 | `busy_retries` | `12` | 上游繁忙 / 5xx / 429 额外换号次数（叠加在 `max_retries` 上）。429「模型服务当前繁忙」是上游 provider 全局拥塞，多试用于跨过几十秒繁忙窗口；同一模型的并发重试由共享闸门错峰 |
 | `busy_retry_delay_ms` | `250` | 上游类错误换号前的基础退避（毫秒，±50% 抖动、按尝试递增，封顶 4×）；并发重试按同模型共享闸门错峰 |
 | `busy_retry_budget_ms` | `20000` | 上游类错误重试的总时间预算（毫秒，从请求进入起算，超时不再继续重试；0 = 不限制）；避免错峰排队 + 多次重试拖进调用方 60s 超时 |
-| `pool_busy_throttle` | `true` | 全池级上游繁忙动态降速闸：按模型 60s 滑动窗口统计 429 占比，偏高时自动降档并发（8→4→1 + 平滑放行），避免繁忙波峰里 247 个号并发补打放大拥塞 |
+| `pool_busy_throttle` | `true` | 全池级上游繁忙动态降速闸：按模型 60s 滑动窗口统计 429 占比，只有偏高时才自动降档并发（健康态不限并发；偏高降到 4，很高降到 1 + 平滑放行），避免繁忙波峰里 247 个号并发补打放大拥塞 |
 | `pool_busy_throttle_window_seconds` | `60` | 降速闸统计窗口（秒） |
 | `pool_busy_throttle_min_samples` | `12` | 窗口内最少样本数，不足不降速 |
 | `pool_busy_throttle_low_ratio` / `high_ratio` | `0.25` / `0.60` | 429 占比达到低阈值降半速、达到高阈值降最低速 |
-| `pool_busy_throttle_max_concurrent` | `8` | 单模型满速并发上限（0 = 关闭降速闸） |
+| `pool_busy_throttle_max_concurrent` | `8` | 降档基准并发（半速上限 = 该值/2 = 4；0 = 关闭降速闸，健康态不限并发） |
 | `pool_busy_throttle_min_concurrent` | `1` | 单模型最低并发上限 |
 | `legacy_headers` | `false` | 是否发 1.x 遗留头（`token` 双写 + `loomy-version`）。默认 false：对齐 2.0.x 原生（只发 Authorization Bearer）；true 回退旧行为 |
 | `x_loomy_client` | `loomy-desktop/2.0.2` | 对齐当前 Loomy 桌面客户端版本；空 = 不发。不要填本机 `~/.loomy` 的真实 device-id |

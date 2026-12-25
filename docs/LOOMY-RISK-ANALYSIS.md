@@ -225,7 +225,7 @@
 | 优先级 | 动作 | 工作量 | 风险 |
 |---|---|---|---|
 | P0 | 保持上一轮改动：busyGate 错峰、busy_retries=12、`busy_retry_budget_ms=20s`、繁忙不罚账号、最终失败一行日志、429 响应 `Retry-After: 2` | ✅ 已完成 | 低 |
-| P1 | 全池级 busy 动态降速闸（`poolgate.go`：按模型 60s 窗口 429 占比自动降并发 8→4→1 + 平滑放行；`/metrics` 暴露 `loomy2api_pool_busy_ratio` 等；面板保存配置热同步） | ✅ 已完成 | 低 |
+| P1 | 全池级 busy 动态降速闸（`poolgate.go`：按模型 60s 窗口 429 占比自动降并发（健康不限并发；偏高 4；很高 1 + 平滑放行）；`/metrics` 暴露 `loomy2api_pool_busy_ratio` 等；面板保存配置热同步） | ✅ 已完成 | 低 |
 | P1 | 配置对齐原生：`X-Loomy-Client` 默认 2.0.2；新增 `legacy_headers`（默认 false，不再发 `token` / `loomy-version`）；`headerExtras` 默认补 `X-Loomy-Request-Purpose: chat.message`、`ChatId`/`MsgId`/`TurnId`；不发送本机真实 device-id | ✅ 已完成 | 低（可回滚） |
 | P2 | 额度查询降频（默认保持 30 分钟，可调到 60）；出口 IP 分散按账号 proxy；发现 401/100002/模型降级自动停号 | 待按部署环境配置 | 中 |
 | P2 | 额度/积分查询降频（30→60 分钟）、面板不主动全池刷 | 低 | 低 |

@@ -76,7 +76,7 @@
   "pool_busy_throttle_high_ratio": 0.6,
   "_pool_busy_throttle_high_ratio": "429 占比达到该值降为最低速（并加平滑放行间隔）",
   "pool_busy_throttle_max_concurrent": 8,
-  "_pool_busy_throttle_max_concurrent": "单模型满速并发上限（0 = 关闭降速闸）",
+  "_pool_busy_throttle_max_concurrent": "降档基准并发（半速上限 = 该值/2，默认 4；0 = 关闭降速闸，健康态不限并发）",
   "pool_busy_throttle_min_concurrent": 1,
   "_pool_busy_throttle_min_concurrent": "单模型最低并发上限",
   "busy_cooldown_seconds": 0,

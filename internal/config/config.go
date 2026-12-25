@@ -151,8 +151,9 @@ type Config struct {
 	// 上游生成时间；防止并发繁忙时错峰排队 + 15 次尝试把请求拖进客户端超时。
 	BusyRetryBudgetMS int `json:"busy_retry_budget_ms"`
 	// PoolBusyThrottle 全池级「上游繁忙」动态降速开关（默认开）：按模型滑动窗口
-	// 统计 429 占比，偏高时自动把该模型的并发上游尝试上限降档（满速 8 → 半速 4 →
-	// 最低 1 + 平滑间隔），避免繁忙波峰里 247 个号并发补打把拥塞放大。
+	// 统计 429 占比，只有偏高时才把该模型的并发上游尝试上限降档（健康态不限并发；
+	// 半速 = max_concurrent/2，默认 4；最低 = min_concurrent，默认 1 + 平滑间隔），
+	// 避免繁忙波峰里 247 个号并发补打把拥塞放大。
 	PoolBusyThrottle bool `json:"pool_busy_throttle"`
 	// PoolBusyThrottleWindowSeconds 统计窗口（秒，默认 60）。
 	PoolBusyThrottleWindowSeconds int `json:"pool_busy_throttle_window_seconds"`
@@ -162,7 +163,8 @@ type Config struct {
 	PoolBusyThrottleLowRatio float64 `json:"pool_busy_throttle_low_ratio"`
 	// PoolBusyThrottleHighRatio 429 占比达到该值即降到最低速（默认 0.60）。
 	PoolBusyThrottleHighRatio float64 `json:"pool_busy_throttle_high_ratio"`
-	// PoolBusyThrottleMaxConcurrent 单模型满速并发上限（默认 8，0 = 关闭降速闸）。
+	// PoolBusyThrottleMaxConcurrent 降档基准并发（半速上限 = 该值/2，默认 8 → 4；
+	// 0 = 关闭降速闸，健康态始终不限并发）。
 	PoolBusyThrottleMaxConcurrent int `json:"pool_busy_throttle_max_concurrent"`
 	// PoolBusyThrottleMinConcurrent 单模型最低并发上限（默认 1）。
 	PoolBusyThrottleMinConcurrent int `json:"pool_busy_throttle_min_concurrent"`

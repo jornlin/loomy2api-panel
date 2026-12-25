@@ -8,12 +8,12 @@
 //     放大拥塞，还会把「多账号 + 高并发 + 无设备凭证」的流量特征暴露给风控。
 //
 // 这个闸门做一件简单的事：滑动窗口统计每个模型最近的尝试结果（200/429/其他），
-// 当 429 占比超过阈值时，按比例降低该模型的并发上限（只影响新请求的选号节奏，
-// 不罚账号、不留存任何账号状态）：
+// 只有在 429 占比超过阈值时才按比例降低该模型的并发上限（健康时不限并发；
+// 只影响新请求的选号节奏，不罚账号、不留存任何账号状态）：
 //
-//	429 占比 < low      → 满速（并发上限 = 配置值，默认 8）
-//	low ≤ 占比 < high   → 降到 一半（默认 4）
-//	占比 ≥ high         → 降到 最低（默认 2）
+//	429 占比 < low      → 不限并发（健康态不设上限，避免正常流量被节流）
+//	low ≤ 占比 < high   → 并发上限降到 max_concurrent/2（默认 4）
+//	占比 ≥ high         → 并发上限降到 min_concurrent（默认 1）
 //
 // 下降到最低后如果持续高 429，额外做平滑退避（每次放行间隔加长到 200ms~2s）。
 // 窗口结果不足样本数（默认 12）时不上闸，避免一两个偶发 429 就降速。
@@ -159,7 +159,7 @@ func (g *poolGate) busyRatio(model string) (ratio float64, samples int) {
 func (g *poolGate) level(model string) (int, int) {
 	ratio, samples := g.busyRatio(model)
 	if samples < g.minSamples {
-		return 0, g.maxConcurrent
+		return 0, 0
 	}
 	switch {
 	case ratio >= g.highRatio:
@@ -167,7 +167,7 @@ func (g *poolGate) level(model string) (int, int) {
 	case ratio >= g.lowRatio:
 		return 1, maxInt(1, g.maxConcurrent/2)
 	default:
-		return 0, g.maxConcurrent
+		return 0, 0
 	}
 }
 
@@ -194,7 +194,7 @@ func (g *poolGate) acquire(model string) (wait time.Duration, ok bool) {
 		m.lastLevel = lvl
 		m.nextRelease = time.Time{}
 	}
-	if m.inflight >= limit {
+	if lvl > 0 && limit > 0 && m.inflight >= limit {
 		// 满了：等一小段时间再试（不阻塞调用线程）。
 		return 100 * time.Millisecond, false
 	}
@@ -247,11 +247,11 @@ func (g *poolGate) countLocked(m *poolGateModel) (busy, n int) {
 func (g *poolGate) levelLocked(model string) (int, int) {
 	m := g.models[model]
 	if m == nil {
-		return 0, g.maxConcurrent
+		return 0, 0
 	}
 	busy, n := g.countLocked(m)
 	if n < g.minSamples {
-		return 0, g.maxConcurrent
+		return 0, 0
 	}
 	ratio := float64(busy) / float64(n)
 	switch {
@@ -260,7 +260,7 @@ func (g *poolGate) levelLocked(model string) (int, int) {
 	case ratio >= g.lowRatio:
 		return 1, maxInt(1, g.maxConcurrent/2)
 	default:
-		return 0, g.maxConcurrent
+		return 0, 0
 	}
 }
 
