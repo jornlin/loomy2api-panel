@@ -777,6 +777,11 @@ func (h *Handler) collectStreamReady(ctx context.Context, req map[string]any, mo
 			continue
 		}
 
+		// 上游已 200 接收：降速槽位只约束「并发发起尝试」，不把整个流式生成期间
+		// 都算进去（否则长流会独占槽位、把其它请求堵在队里）。
+		h.releaseBusySlot(model)
+		h.noteAttemptOutcome(model, false)
+
 		if onReady != nil {
 			onReady(served)
 			onReady = nil
@@ -804,8 +809,6 @@ func (h *Handler) collectStreamReady(ctx context.Context, req map[string]any, mo
 		out := agg.Result(model)
 		pts, prompt, completion, reasoning := usageParts(agg.Usage())
 		trace.finishAttempt(http.StatusOK, "", "")
-		h.releaseBusySlot(model)
-		h.noteAttemptOutcome(model, false)
 		h.Pool.ReportSuccess(acc, skey, model, pts)
 		rec := usage.Record{
 			Account: acc.Name, Model: model, Kind: "chat", Stream: false, Status: 200,
@@ -929,7 +932,8 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 		h.fail(w, r, "chat", model, lastAcc, lastStatus, lastBody, started)
 		return
 	}
-	defer func() { h.releaseBusySlot(model); h.noteAttemptOutcome(model, false) }()
+	h.releaseBusySlot(model)
+	h.noteAttemptOutcome(model, false)
 	defer h.Pool.ReleaseModel(lastAcc, model)
 	defer lastResp.Body.Close()
 
@@ -1168,7 +1172,8 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 		h.fail(w, r, "responses", model, acc, lastStatus, lastBody, started)
 		return
 	}
-	defer func() { h.releaseBusySlot(model); h.noteAttemptOutcome(model, false) }()
+	h.releaseBusySlot(model)
+	h.noteAttemptOutcome(model, false)
 	defer h.Pool.ReleaseModel(acc, model)
 	defer resp.Body.Close()
 
@@ -1398,7 +1403,8 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 		writeAnthropicErr(w, lastStatus, lastBody)
 		return
 	}
-	defer func() { h.releaseBusySlot(model); h.noteAttemptOutcome(model, false) }()
+	h.releaseBusySlot(model)
+	h.noteAttemptOutcome(model, false)
 	defer h.Pool.ReleaseModel(acc, model)
 	defer resp.Body.Close()
 
