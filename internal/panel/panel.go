@@ -361,6 +361,7 @@ func (p *Panel) saveConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	// 池参数热生效
 	p.pool.SetOptions(poolOptions(p.cfg))
+	server.NotifyConfigChanged()
 	p.Logf("配置已保存（%d 项）", len(patch))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "restart_required": restart,

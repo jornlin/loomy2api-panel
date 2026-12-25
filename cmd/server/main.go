@@ -76,6 +76,7 @@ func main() {
 	upTimeout := time.Duration(cfg.TimeoutSecond) * time.Second
 	up := upstream.NewClientWithIdentity(cfg.Upstream, cfg.LoomyVersion, cfg.Proxy, upTimeout,
 		cfg.ClientIdentity, cfg.KernelIdentity, cfg.DeviceIdentity)
+	up.LegacyHeaders = cfg.LegacyHeaders
 	// 2.0 积分/签到服务（与模型网关不同域名）：用于每日积分权威口径 + 自动领取。
 	up.WorkspaceBase = cfg.WorkspaceBase
 
@@ -91,6 +92,7 @@ func main() {
 	// ---- 网关 ----
 	h := server.New(cfg, p, up, ledger)
 	server.Version = appVersion
+	server.RegisterConfigSync(h.SyncConfig)
 
 	// ---- 面板 ----
 	pl := panel.New(cfg, p, accClient, up, ledger, h.Models, appVersion)

@@ -19,10 +19,13 @@ func TestHeadersIdentityCompat(t *testing.T) {
 			t.Fatalf("未配置时不应发送 %s，实际 %q", name, h.Get(name))
 		}
 	}
-	for _, name := range []string{"Authorization", "token", "traceparent", "loomy-version"} {
+	for _, name := range []string{"Authorization", "traceparent"} {
 		if h.Get(name) == "" {
-			t.Fatalf("1.x 必需头 %s 缺失", name)
+			t.Fatalf("必需头 %s 缺失", name)
 		}
+	}
+	if h.Get("token") != "" || h.Get("loomy-version") != "" {
+		t.Fatal("默认（2.0.x 原生形状）不应发 token / loomy-version 遗留头")
 	}
 
 	two := NewClientWithIdentity("https://example.com", "2.0.0", "", time.Second,
@@ -38,9 +41,12 @@ func TestHeadersIdentityCompat(t *testing.T) {
 			t.Fatalf("%s = %q，期望 %q", name, got, value)
 		}
 	}
-	// 身份头不能挤掉 1.x 必需头。
-	if h.Get("Authorization") != "Bearer sess" || h.Get("token") != "sess" {
-		t.Fatal("身份头不应影响鉴权头")
+	// 身份头不能挤掉鉴权头。
+	if h.Get("Authorization") != "Bearer sess" {
+		t.Fatal("身份头不应影响 Authorization")
+	}
+	if h.Get("token") != "" {
+		t.Fatal("默认不应发 token 双写头")
 	}
 }
 

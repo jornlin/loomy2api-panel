@@ -1,0 +1,307 @@
+// poolgate.go 全池级「上游繁忙」动态降速闸（按模型）。
+//
+// 背景（2026-12-25 实测 + 研究 docs/LOOMY-RISK-ANALYSIS.md）：
+//   - 429「模型服务当前繁忙」是 Loomy 上游 provider（iflytek-spark-loomy-2）的全局
+//     拥塞，白天 10:00-23:00 的尝试里 80%–88% 是 429，夜间回落到 20% 左右；
+//   - 换号/换模型/换头都无法绕过，唯一变量是时间（波峰长度从几十秒到几十分钟）；
+//   - 繁忙波峰里如果仍以全速把 247 个号的请求并发打上去，上游只会更满，重试只会
+//     放大拥塞，还会把「多账号 + 高并发 + 无设备凭证」的流量特征暴露给风控。
+//
+// 这个闸门做一件简单的事：滑动窗口统计每个模型最近的尝试结果（200/429/其他），
+// 当 429 占比超过阈值时，按比例降低该模型的并发上限（只影响新请求的选号节奏，
+// 不罚账号、不留存任何账号状态）：
+//
+//	429 占比 < low      → 满速（并发上限 = 配置值，默认 8）
+//	low ≤ 占比 < high   → 降到 一半（默认 4）
+//	占比 ≥ high         → 降到 最低（默认 2）
+//
+// 下降到最低后如果持续高 429，额外做平滑退避（每次放行间隔加长到 200ms~2s）。
+// 窗口结果不足样本数（默认 12）时不上闸，避免一两个偶发 429 就降速。
+// 关闭方式：max_concurrent_per_model = 0 或 busy_throttle_* 配置为 0（见 config）。
+package server
+
+import (
+	"sync"
+	"time"
+)
+
+// poolGate 按模型维护滑动窗口结果与并发槽位。
+type poolGate struct {
+	mu     sync.Mutex
+	models map[string]*poolGateModel
+
+	// 配置（由 Handler 每次调用传入，热更新无需重建闸门；这里存默认值便于测试）。
+	maxConcurrent int           // 384 满速时的单模型并发上限
+	window        time.Duration // 统计窗口
+	minSamples    int           // 少于该样本数不降速
+	lowRatio      float64       // 低于该 429 占比：满速
+	highRatio     float64       // 高于该 429 占比：降到最低
+	minConcurrent int           // 最低并发
+}
+
+type poolGateModel struct {
+	// results 最近一次尝试的结果与时间戳：busy=true 表示 429「上游繁忙」。
+	results []poolGateResult
+	// inflight 当前在该模型上占用并发槽的请求数。
+	inflight int
+	// nextRelease 降到最低档后，下一次可放行的最早时刻（平滑间隔）。
+	nextRelease time.Time
+	// lastLevel 上次档位（变化时清空 nextRelease）。
+	lastLevel int
+}
+
+type poolGateResult struct {
+	at   time.Time
+	busy bool
+}
+
+func newPoolGate() *poolGate {
+	return &poolGate{
+		models:        map[string]*poolGateModel{},
+		maxConcurrent: 8,
+		window:        60 * time.Second,
+		minSamples:    12,
+		lowRatio:      0.25,
+		highRatio:     0.60,
+		minConcurrent: 1,
+	}
+}
+
+// configure 热更新参数（0 值表示保持当前）。
+func (g *poolGate) configure(maxConcurrent int, window time.Duration, minSamples int, low, high float64, minConcurrent int) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if maxConcurrent > 0 {
+		g.maxConcurrent = maxConcurrent
+	}
+	if window > 0 {
+		g.window = window
+	}
+	if minSamples > 0 {
+		g.minSamples = minSamples
+	}
+	if low > 0 && low < 1 {
+		g.lowRatio = low
+	}
+	if high > 0 && high <= 1 {
+		g.highRatio = high
+	}
+	if minConcurrent > 0 {
+		g.minConcurrent = minConcurrent
+	}
+	if g.minConcurrent > g.maxConcurrent {
+		g.minConcurrent = g.maxConcurrent
+	}
+}
+
+// record 记录一次上游尝试的结果（busy=true 表示 429「模型服务当前繁忙」）。
+func (g *poolGate) record(model string, busy bool) {
+	if g == nil || model == "" {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	m := g.models[model]
+	if m == nil {
+		m = &poolGateModel{}
+		g.models[model] = m
+	}
+	now := time.Now()
+	m.results = append(m.results, poolGateResult{at: now, busy: busy})
+	cutoff := now.Add(-g.window)
+	i := 0
+	for i < len(m.results) && m.results[i].at.Before(cutoff) {
+		i++
+	}
+	if i > 0 {
+		m.results = m.results[i:]
+	}
+	if n := g.maxSamples(); n > 0 && len(m.results) > n {
+		m.results = m.results[len(m.results)-n:]
+	}
+}
+
+// maxSamples 窗口内最多保留的样本数。窗口时长乘以一个经验速率（每分钟最多约 300 次，
+// 60s 窗口约 300 条；限制到 2000 条防极端情况内存膨胀）。
+func (g *poolGate) maxSamples() int {
+	n := int(g.window / (200 * time.Millisecond))
+	if n < 64 {
+		n = 64
+	}
+	if n > 2000 {
+		n = 2000
+	}
+	return n
+}
+
+// busyRatio 当前窗口内 429 占比与样本数。
+func (g *poolGate) busyRatio(model string) (ratio float64, samples int) {
+	if g == nil {
+		return 0, 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	m := g.models[model]
+	if m == nil || len(m.results) == 0 {
+		return 0, 0
+	}
+	busy, n := g.countLocked(m)
+	if n == 0 {
+		return 0, 0
+	}
+	return float64(busy) / float64(n), n
+}
+
+// level 当前档位：0=满速，1=半速，2=最低速，3=最低速 + 平滑间隔。
+func (g *poolGate) level(model string) (int, int) {
+	ratio, samples := g.busyRatio(model)
+	if samples < g.minSamples {
+		return 0, g.maxConcurrent
+	}
+	switch {
+	case ratio >= g.highRatio:
+		return 2, g.minConcurrent
+	case ratio >= g.lowRatio:
+		return 1, maxInt(1, g.maxConcurrent/2)
+	default:
+		return 0, g.maxConcurrent
+	}
+}
+
+// acquire 为一次上游尝试占用并发槽；满槽返回可等待时长（由调用方 sleep 后重试）。
+//
+// 返回 (waited=false, acquire=true) 表示拿到槽位，调用方必须在结束后 release。
+// 返回 (wait=0, acquire=false) 表示当前不可用（如被限速），调用方应当 sleep 后重试。
+func (g *poolGate) acquire(model string) (wait time.Duration, ok bool) {
+	if g == nil {
+		return 0, true
+	}
+	if model == "" {
+		model = "_"
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	m := g.models[model]
+	if m == nil {
+		m = &poolGateModel{}
+		g.models[model] = m
+	}
+	lvl, limit := g.levelLocked(model)
+	if m.lastLevel != lvl {
+		m.lastLevel = lvl
+		m.nextRelease = time.Time{}
+	}
+	if m.inflight >= limit {
+		// 满了：等一小段时间再试（不阻塞调用线程）。
+		return 100 * time.Millisecond, false
+	}
+	if lvl >= 2 {
+		// 最低档：平滑间隔——相邻两次放行至少间隔 200~500ms，避免多个请求同时解冻一起打。
+		now := time.Now()
+		if now.Before(m.nextRelease) {
+			return m.nextRelease.Sub(now), false
+		}
+		m.nextRelease = now.Add(200*time.Millisecond + time.Duration(randInt63n(300))*time.Millisecond)
+	}
+	m.inflight++
+	return 0, true
+}
+
+// release 归还并发槽。
+func (g *poolGate) release(model string) {
+	if g == nil {
+		return
+	}
+	if model == "" {
+		model = "_"
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if m := g.models[model]; m != nil && m.inflight > 0 {
+		m.inflight--
+	}
+}
+
+// countLocked 调用方已持锁：统计当前窗口内的 429 数与样本数（先裁剪过期样本）。
+func (g *poolGate) countLocked(m *poolGateModel) (busy, n int) {
+	cutoff := time.Now().Add(-g.window)
+	i := 0
+	for i < len(m.results) && m.results[i].at.Before(cutoff) {
+		i++
+	}
+	if i > 0 {
+		m.results = m.results[i:]
+	}
+	for _, r := range m.results {
+		if r.busy {
+			busy++
+		}
+	}
+	return busy, len(m.results)
+}
+
+// levelLocked 调用方已持锁。
+func (g *poolGate) levelLocked(model string) (int, int) {
+	m := g.models[model]
+	if m == nil {
+		return 0, g.maxConcurrent
+	}
+	busy, n := g.countLocked(m)
+	if n < g.minSamples {
+		return 0, g.maxConcurrent
+	}
+	ratio := float64(busy) / float64(n)
+	switch {
+	case ratio >= g.highRatio:
+		return 2, g.minConcurrent
+	case ratio >= g.lowRatio:
+		return 1, maxInt(1, g.maxConcurrent/2)
+	default:
+		return 0, g.maxConcurrent
+	}
+}
+
+// snapshot 面板/指标用：返回每个模型的 429 占比、样本数与当前并发档位。
+func (g *poolGate) snapshot() map[string]map[string]any {
+	out := map[string]map[string]any{}
+	if g == nil {
+		return out
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for model, m := range g.models {
+		busy, n := g.countLocked(m)
+		if n == 0 {
+			continue
+		}
+		lvl, limit := g.levelLocked(model)
+		out[model] = map[string]any{
+			"busy_ratio":  float64(busy) / float64(n),
+			"samples":     n,
+			"level":       lvl,
+			"limit":       limit,
+			"inflight":    m.inflight,
+			"max_samples": g.maxSamples(),
+		}
+	}
+	return out
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// randInt63n 简单伪随机（避免直接依赖 math/rand 的全局锁竞争；只用于抖动）。
+func randInt63n(n int64) int64 {
+	if n <= 1 {
+		return 0
+	}
+	// time.Now().UnixNano() 的低位足够作为抖动来源，无需全局 rand 状态。
+	return time.Now().UnixNano() % n
+}

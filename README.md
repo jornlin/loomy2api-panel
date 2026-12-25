@@ -232,12 +232,23 @@ curl http://127.0.0.1:17890/v1/responses \
 | `sticky_ttl_seconds` | `1800` | 会话粘性 TTL（0 = 关闭） |
 | `soft_rate_base_seconds` | `600` | 429 软冷却基数 |
 | `soft_rate_max_seconds` | `7200` | 软冷却封顶 |
-| `model_busy_cooldown_seconds` | `5` | 429「模型服务当前繁忙」的「账号×模型」级冷却基数（连续繁忙指数加倍，冷却窗口内重复命中不延长；10 分钟无命中自动衰减；0 = 退回 `busy_cooldown_seconds` 整号短冷却） |
-| `model_busy_cooldown_max_seconds` | `60` | 上游繁忙模型级冷却上限（秒） |
+| `model_busy_cooldown_seconds` | `0` | 旧版 429「模型服务当前繁忙」的「账号×模型」级冷却基数。默认 0 = 关闭：该 429 是 provider `iflytek-spark-loomy-2` 全局拥塞，与账号无关，默认不再罚账号（只记请求记录，重试由共享 busyGate 错峰）；显式 >0 才启用旧冷却 |
+| `model_busy_cooldown_max_seconds` | `60` | 上游繁忙模型级冷却上限（秒，仅上一项 >0 时生效） |
 | `breaker_threshold` | `5` | 连败多少次熔断 |
 | `keepalive_min_tokens` | `1500` | 非流式长任务阈值（超此值内部转流式） |
 | `keepalive_early_seconds` | `10` | 非流式请求等上游首帧超此秒数就先发 200 头+空白保活，防调用方 30/60s 超时断开（0 = 关闭） |
-| `max_retries` | `2` | 换号重试次数 |
+| `max_retries` | `2` | 普通错误（400/422 等）换号重试次数 |
+| `busy_retries` | `12` | 上游繁忙 / 5xx / 429 额外换号次数（叠加在 `max_retries` 上）。429「模型服务当前繁忙」是上游 provider 全局拥塞，多试用于跨过几十秒繁忙窗口；同一模型的并发重试由共享闸门错峰 |
+| `busy_retry_delay_ms` | `250` | 上游类错误换号前的基础退避（毫秒，±50% 抖动、按尝试递增，封顶 4×）；并发重试按同模型共享闸门错峰 |
+| `busy_retry_budget_ms` | `20000` | 上游类错误重试的总时间预算（毫秒，从请求进入起算，超时不再继续重试；0 = 不限制）；避免错峰排队 + 多次重试拖进调用方 60s 超时 |
+| `pool_busy_throttle` | `true` | 全池级上游繁忙动态降速闸：按模型 60s 滑动窗口统计 429 占比，偏高时自动降档并发（8→4→1 + 平滑放行），避免繁忙波峰里 247 个号并发补打放大拥塞 |
+| `pool_busy_throttle_window_seconds` | `60` | 降速闸统计窗口（秒） |
+| `pool_busy_throttle_min_samples` | `12` | 窗口内最少样本数，不足不降速 |
+| `pool_busy_throttle_low_ratio` / `high_ratio` | `0.25` / `0.60` | 429 占比达到低阈值降半速、达到高阈值降最低速 |
+| `pool_busy_throttle_max_concurrent` | `8` | 单模型满速并发上限（0 = 关闭降速闸） |
+| `pool_busy_throttle_min_concurrent` | `1` | 单模型最低并发上限 |
+| `legacy_headers` | `false` | 是否发 1.x 遗留头（`token` 双写 + `loomy-version`）。默认 false：对齐 2.0.x 原生（只发 Authorization Bearer）；true 回退旧行为 |
+| `x_loomy_client` | `loomy-desktop/2.0.2` | 对齐当前 Loomy 桌面客户端版本；空 = 不发。不要填本机 `~/.loomy` 的真实 device-id |
 | `proxy` | `""` | 全局出口代理，账号可单独覆盖 |
 
 面板里改配置会区分**热生效**与**需重启**：`listen` / `auth_dir` / `state_file` /

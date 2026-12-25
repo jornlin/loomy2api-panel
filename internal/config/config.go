@@ -44,9 +44,11 @@ const (
 	// 让旧部署继续工作；默认值跟随当前客户端版本，避免自报过时版本。
 	DefaultLoomyVersion = "2.0.0"
 
-	// DefaultClientIdentity 2.0.0 新增的 X-Loomy-Client 头值，形如
-	// 「loomy-desktop/<版本>」。2.0.0 在每次核心请求上都会带上它。
-	DefaultClientIdentity = "loomy-desktop/" + DefaultLoomyVersion
+	// DefaultClientIdentity 2.0 新增的 X-Loomy-Client 头值，形如
+	// 「loomy-desktop/<版本>」。原生 2.0.2 发送 loomy-desktop/2.0.2（或
+	// loomy-desktop/2.0.2-unmarked，当原生 mark 模块不可用时）；这里对齐当前
+	// 桌面客户端版本 2.0.2，减少请求形状与官方流量的可区分性。
+	DefaultClientIdentity = "loomy-desktop/2.0.2"
 
 	// 登录态有效期：客户端明确申请 14 天，且没有 refresh token。
 	SessionExpireSeconds = 14 * 24 * 3600
@@ -125,7 +127,11 @@ type Config struct {
 	ClientIdentity string `json:"x_loomy_client"`    // X-Loomy-Client，如 loomy-desktop/2.0.0
 	KernelIdentity string `json:"x_loomy_kernel"`    // X-Loomy-Kernel，如 pi/1.4.0
 	DeviceIdentity string `json:"x_loomy_device_id"` // X-Loomy-Device-ID
-	Proxy          string `json:"proxy"`
+	// LegacyHeaders 是否发送 1.x 遗留头（token 双写、loomy-version）。默认 false：
+	// 2.0.x 原生客户端只发 Authorization Bearer、不发 loomy-version；发这些头会
+	// 让请求形状与原生流量可区分（见 docs/LOOMY-RISK-ANALYSIS.md §3.3）。显式 true 回退。
+	LegacyHeaders bool   `json:"legacy_headers"`
+	Proxy         string `json:"proxy"`
 
 	DefaultModel  string `json:"default_model"`
 	StripPrefix   bool   `json:"strip_model_prefix"`
@@ -133,18 +139,40 @@ type Config struct {
 	// MaxRetries 普通错误（400/422/业务错误）的换号重试次数（含首次，默认 2）。
 	MaxRetries int `json:"max_retries"`
 	// BusyRetries 上游繁忙 / 5xx / 429 时，在 max_retries 之外额外允许的换号次数。
-	// 这类失败通常几百毫秒就返回，多试几个号代价很小，却能避开大片「上游抖动」。
+	// 实测（2026-12-25）429「模型服务当前繁忙」是上游 provider 级全局拥塞
+	// （iflytek-spark-loomy-2），换号本身不提高命中率，多试的价值是跨过几十秒
+	// 的繁忙窗口：9 次尝试只覆盖约 8 秒，默认提高到 12（共 15 次尝试），
+	// 配合 busyGate 错峰，可多救回约 1/4 原本会以 429 结束的请求。
 	BusyRetries int `json:"busy_retries"`
 	// BusyRetryDelayMS 上游类错误换号前的短退避（毫秒，带 ±50% 抖动）。
 	BusyRetryDelayMS int `json:"busy_retry_delay_ms"`
+	// BusyRetryBudgetMS 上游类错误重试的总时间预算（毫秒）：从请求进入开始计，
+	// 超过后不再继续换号重试（0 = 不限制）。默认 20s，给 60s 客户端超时留足
+	// 上游生成时间；防止并发繁忙时错峰排队 + 15 次尝试把请求拖进客户端超时。
+	BusyRetryBudgetMS int `json:"busy_retry_budget_ms"`
+	// PoolBusyThrottle 全池级「上游繁忙」动态降速开关（默认开）：按模型滑动窗口
+	// 统计 429 占比，偏高时自动把该模型的并发上游尝试上限降档（满速 8 → 半速 4 →
+	// 最低 1 + 平滑间隔），避免繁忙波峰里 247 个号并发补打把拥塞放大。
+	PoolBusyThrottle bool `json:"pool_busy_throttle"`
+	// PoolBusyThrottleWindowSeconds 统计窗口（秒，默认 60）。
+	PoolBusyThrottleWindowSeconds int `json:"pool_busy_throttle_window_seconds"`
+	// PoolBusyThrottleMinSamples 窗口内最少样本数（默认 12），不足不降速。
+	PoolBusyThrottleMinSamples int `json:"pool_busy_throttle_min_samples"`
+	// PoolBusyThrottleLowRatio 429 占比达到该值即降到半速（默认 0.25）。
+	PoolBusyThrottleLowRatio float64 `json:"pool_busy_throttle_low_ratio"`
+	// PoolBusyThrottleHighRatio 429 占比达到该值即降到最低速（默认 0.60）。
+	PoolBusyThrottleHighRatio float64 `json:"pool_busy_throttle_high_ratio"`
+	// PoolBusyThrottleMaxConcurrent 单模型满速并发上限（默认 8，0 = 关闭降速闸）。
+	PoolBusyThrottleMaxConcurrent int `json:"pool_busy_throttle_max_concurrent"`
+	// PoolBusyThrottleMinConcurrent 单模型最低并发上限（默认 1）。
+	PoolBusyThrottleMinConcurrent int `json:"pool_busy_throttle_min_concurrent"`
 	// BusyCooldownSeconds 上游全局繁忙（如 429「模型服务当前繁忙」）的旧口径：
-	// 给该账号的极短冷却。现在主处置是「账号 × 模型」级繁忙冷却
-	// （ModelBusyCooldownSeconds）；仅当它=0（关闭）或请求没带 model 时，
-	// 才退回这个整号短冷却兜底。
+	// 给该账号的极短冷却。默认 0 = 关闭：实测该 429 是 provider 全局拥塞，
+	// 与账号无关，默认不再罚账号；仅显式设为 >0 时才启用账号级冷却。
 	BusyCooldownSeconds int `json:"busy_cooldown_seconds"`
 	// ModelBusyCooldownSeconds 上游繁忙 429（「模型服务当前繁忙」）的「账号 × 模型」级
-	// 冷却基数（秒）：连续繁忙按 2 的幂有界退避、封顶 ModelBusyCooldownMaxSeconds。
-	// 只对该模型生效，不罚整号；0 = 关闭该机制（退回 BusyCooldownSeconds 全局短冷却）。
+	// 冷却基数（秒）。默认 0 = 关闭（由 server 层 busyGate 共享错峰）；显式 >0
+	// 时保留旧版账号×模型级指数冷却。
 	ModelBusyCooldownSeconds int `json:"model_busy_cooldown_seconds"`
 	// ModelBusyCooldownMaxSeconds 繁忙模型级冷却上限（秒）。
 	ModelBusyCooldownMaxSeconds int `json:"model_busy_cooldown_max_seconds"`
@@ -271,16 +299,25 @@ func Defaults() *Config {
 		AccountAppID:   DefaultAccountApp,
 		LoomyVersion:   DefaultLoomyVersion,
 		ClientIdentity: DefaultClientIdentity,
+		LegacyHeaders:  false,
 
 		DefaultModel:  "imodel/deepseek-v4-flash-0731",
 		StripPrefix:   true,
 		TimeoutSecond: 3600,
 		MaxRetries:    2,
 
-		BusyRetries:                     6,
+		BusyRetries:                     12,
 		BusyRetryDelayMS:                250,
-		BusyCooldownSeconds:             3,
-		ModelBusyCooldownSeconds:        5,
+		BusyRetryBudgetMS:               20000,
+		PoolBusyThrottle:                true,
+		PoolBusyThrottleWindowSeconds:   60,
+		PoolBusyThrottleMinSamples:      12,
+		PoolBusyThrottleLowRatio:        0.25,
+		PoolBusyThrottleHighRatio:       0.60,
+		PoolBusyThrottleMaxConcurrent:   8,
+		PoolBusyThrottleMinConcurrent:   1,
+		BusyCooldownSeconds:             0,
+		ModelBusyCooldownSeconds:        0,
 		ModelBusyCooldownMaxSeconds:     60,
 		ModelUnavailableCooldownSeconds: 90,
 
@@ -416,6 +453,7 @@ var envMap = map[string]string{
 	"LOOMY_KEEPALIVE_EARLY_SECONDS": "keepalive_early_seconds",
 	"LOOMY_BUSY_RETRIES":            "busy_retries",
 	"LOOMY_BUSY_RETRY_DELAY_MS":     "busy_retry_delay_ms",
+	"LOOMY_BUSY_RETRY_BUDGET_MS":    "busy_retry_budget_ms",
 	"LOOMY_BUSY_COOLDOWN":           "busy_cooldown_seconds",
 	"LOOMY_PANEL_OFF":               "", // 占位：不接受
 }
@@ -527,6 +565,42 @@ func (c *Config) normalize() {
 	}
 	if c.BusyRetryDelayMS > 5000 {
 		c.BusyRetryDelayMS = 5000
+	}
+	if c.BusyRetryBudgetMS < 0 {
+		c.BusyRetryBudgetMS = 0
+	}
+	if c.BusyRetryBudgetMS > 120000 {
+		c.BusyRetryBudgetMS = 120000
+	}
+	if c.PoolBusyThrottleWindowSeconds < 5 {
+		c.PoolBusyThrottleWindowSeconds = 60
+	}
+	if c.PoolBusyThrottleWindowSeconds > 3600 {
+		c.PoolBusyThrottleWindowSeconds = 3600
+	}
+	if c.PoolBusyThrottleMinSamples < 1 {
+		c.PoolBusyThrottleMinSamples = 12
+	}
+	if c.PoolBusyThrottleLowRatio <= 0 || c.PoolBusyThrottleLowRatio >= 1 {
+		c.PoolBusyThrottleLowRatio = 0.25
+	}
+	if c.PoolBusyThrottleHighRatio <= 0 || c.PoolBusyThrottleHighRatio > 1 {
+		c.PoolBusyThrottleHighRatio = 0.60
+	}
+	if c.PoolBusyThrottleHighRatio < c.PoolBusyThrottleLowRatio {
+		c.PoolBusyThrottleHighRatio = c.PoolBusyThrottleLowRatio
+	}
+	if c.PoolBusyThrottleMaxConcurrent < 0 {
+		c.PoolBusyThrottleMaxConcurrent = 0
+	}
+	if c.PoolBusyThrottleMaxConcurrent > 64 {
+		c.PoolBusyThrottleMaxConcurrent = 64
+	}
+	if c.PoolBusyThrottleMinConcurrent < 1 {
+		c.PoolBusyThrottleMinConcurrent = 1
+	}
+	if c.PoolBusyThrottleMaxConcurrent > 0 && c.PoolBusyThrottleMinConcurrent > c.PoolBusyThrottleMaxConcurrent {
+		c.PoolBusyThrottleMinConcurrent = c.PoolBusyThrottleMaxConcurrent
 	}
 	if c.BusyCooldownSeconds < 0 {
 		c.BusyCooldownSeconds = 0
@@ -688,7 +762,7 @@ func (c *Config) Save(patch map[string]any) ([]string, error) {
 var restartKeys = []string{"listen", "auth_dir", "state_file", "upstream", "account_base", "workspace_base", "log_dir",
 	// 上游客户端在 main 里只装配一次（loomy_version 与 2.0.0 身份头都在装配期写入），
 	// 面板改这些必须重启，否则会显示「已保存」但实际不生效。
-	"loomy_version", "x_loomy_client", "x_loomy_kernel", "x_loomy_device_id",
+	"loomy_version", "x_loomy_client", "x_loomy_kernel", "x_loomy_device_id", "legacy_headers",
 	// 别名表在 server.New 时构建，运行中改不会生效。
 	"model_aliases"}
 

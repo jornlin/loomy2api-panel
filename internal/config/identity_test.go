@@ -82,8 +82,11 @@ func TestClientIdentityDefaults(t *testing.T) {
 	if c.LoomyVersion != "2.0.0" {
 		t.Errorf("loomy_version 默认 = %q，期望 2.0.0", c.LoomyVersion)
 	}
-	if c.ClientIdentity != "loomy-desktop/2.0.0" {
+	if c.ClientIdentity != "loomy-desktop/2.0.2" {
 		t.Errorf("x_loomy_client 默认 = %q", c.ClientIdentity)
+	}
+	if c.LegacyHeaders {
+		t.Error("legacy_headers 默认应为 false（2.0.x 原生不发 token / loomy-version）")
 	}
 	if c.KernelIdentity != "" || c.DeviceIdentity != "" {
 		t.Errorf("kernel/device 默认应为空，实际 %q / %q", c.KernelIdentity, c.DeviceIdentity)

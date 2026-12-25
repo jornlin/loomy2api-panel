@@ -13,7 +13,8 @@ import (
 	"github.com/misakano7545/loomy2api-panel/internal/config"
 )
 
-// TestHeadersRequired 三个必需头齐全且 Authorization 双写。
+// TestHeadersRequired 最小必需头：Authorization + traceparent（2.0.x 原生形状）。
+// 1.x 遗留头（token / loomy-version）默认不发，显式打开 LegacyHeaders 才带。
 func TestHeadersRequired(t *testing.T) {
 	c := NewClient("https://example.com/api/v1", "0.9.38", "", 10*time.Second)
 	h := c.Headers("sess-abc", nil)
@@ -21,12 +22,22 @@ func TestHeadersRequired(t *testing.T) {
 	if got := h.Get("Authorization"); got != "Bearer sess-abc" {
 		t.Errorf("Authorization = %q", got)
 	}
+	if got := h.Get("token"); got != "" {
+		t.Errorf("token 默认不应发送（2.0.x 原生只发 Bearer），实际 %q", got)
+	}
+	if got := h.Get("loomy-version"); got != "" {
+		t.Errorf("loomy-version 默认不应发送，实际 %q", got)
+	}
+	// 打开 LegacyHeaders 恢复 1.x 行为（兼容旧网关）。
+	c.LegacyHeaders = true
+	h = c.Headers("sess-abc", nil)
 	if got := h.Get("token"); got != "sess-abc" {
-		t.Errorf("token = %q（useSessionAuth 双写）", got)
+		t.Errorf("LegacyHeaders 时 token = %q", got)
 	}
 	if got := h.Get("loomy-version"); got != "0.9.38" {
-		t.Errorf("loomy-version = %q", got)
+		t.Errorf("LegacyHeaders 时 loomy-version = %q", got)
 	}
+	h = c.Headers("sess-abc", nil)
 	tp := h.Get("traceparent")
 	parts := strings.Split(tp, "-")
 	if len(parts) != 4 || parts[0] != "00" || len(parts[1]) != 32 || len(parts[2]) != 16 {

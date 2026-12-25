@@ -2,8 +2,10 @@
 //
 // 口径：
 //   - 上游类错误（429「模型服务当前繁忙」、502/503、连接被拒）往往几百毫秒就返回，
-//     换一个号大概率就能成功，所以给它单独放大预算（max_retries + busy_retries），
-//     并在每次换号之间做一次短退避；
+//     给它单独放大预算（max_retries + busy_retries），并在每次换号之间做一次短退避。
+//     注意：429「模型服务当前繁忙」是 provider 级全局拥塞（见 busygate.go），换号
+//     并不能提高命中率；多试几次的价值在于跨过几十秒的繁忙窗口，重试之间由
+//     busyGate 共享错峰，避免并发请求同一秒补打；
 //   - 客户端类错误（400/422 等）同样换号重试（只走 max_retries 基础预算），
 //     只有换号一定没用的模型级 404 / 裸 404（FaultNotFound）立即停止；
 //   - 记录逐次尝试轨迹（账号 / 上游状态 / 分类 / 耗时），供面板「请求记录」展示与筛选。
@@ -43,14 +45,31 @@ func (h *Handler) maxAttempts() int { return h.attemptLimit() + h.busyRetries() 
 // retryBudgetExhausted 在第 attempt 次尝试失败后，判断是否不能再换号了。
 //
 // 上游类（429/5xx/繁忙）额外消耗 busy_retries 预算，让一次请求能试更多账号，
-// 而不是撞满两个号就中断。客户端错误（400/422 等）现在也会换号重试（2026-12-20
-// 实测：上游偶尔对单号返回「请求有误，请重试」，换号往往就好），但只用
-// max_retries 基础预算；只有「换号一定没用」的模型级 404 / 裸 404 才立即停止。
-func (h *Handler) retryBudgetExhausted(attempt int, fault pool.Fault) bool {
+// 而不是撞满两个号就中断；同时受 busy_retry_budget_ms 总时长约束，避免并发
+// 错峰排队 + 多次重试把请求拖进调用方 60s 超时。
+// 客户端错误（400/422 等）现在也会换号重试（2026-12-20 实测：上游偶尔对单号
+// 返回「请求有误，请重试」，换号往往就好），但只用 max_retries 基础预算；
+// 只有「换号一定没用」的模型级 404 / 裸 404 才立即停止。
+func (h *Handler) retryBudgetExhausted(t *attemptTrace, attempt int, fault pool.Fault) bool {
 	if pool.BusyFault(fault) {
-		return attempt >= h.maxAttempts()
+		if attempt >= h.maxAttempts() {
+			return true
+		}
+		if budget := h.busyRetryBudget(); budget > 0 && t != nil && !t.started.IsZero() &&
+			time.Since(t.started) >= budget {
+			return true
+		}
+		return false
 	}
 	return attempt >= h.attemptLimit()
+}
+
+// busyRetryBudget 上游类重试的总时长预算（0 = 不限制）。
+func (h *Handler) busyRetryBudget() time.Duration {
+	if h.Cfg == nil || h.Cfg.BusyRetryBudgetMS <= 0 {
+		return 0
+	}
+	return time.Duration(h.Cfg.BusyRetryBudgetMS) * time.Millisecond
 }
 
 // shouldRetryFault 该故障是否值得 / 允许换号重试。
@@ -62,18 +81,32 @@ func shouldRetryFault(f pool.Fault) bool {
 	return !pool.FatalRequest(f) || f == pool.FaultClient
 }
 
-// transportRetryExhausted 连接 / 断流类错误（没有上游状态码）也用宽预算：
-// 这类失败同样与账号无关，换号重试通常有效。
-func (h *Handler) transportRetryExhausted(attempt int) bool {
-	return attempt >= h.maxAttempts()
+// transportRetryExhausted 连接 / 断流类错误（没有上游状态码）也用宽预算、
+// 同样受 busy_retry_budget_ms 总时长约束。
+func (h *Handler) transportRetryExhausted(t *attemptTrace, attempt int) bool {
+	if attempt >= h.maxAttempts() {
+		return true
+	}
+	if budget := h.busyRetryBudget(); budget > 0 && t != nil && !t.started.IsZero() &&
+		time.Since(t.started) >= budget {
+		return true
+	}
+	return false
 }
 
-// acquireWithGrace 选号失败时短暂等待再试。
+// acquireWithGrace 选号失败时短暂等待再试；并在进入上游前经过全池繁忙降速闸。
 //
 // 高并发时单号在途上限（max_inflight_per_account）很容易瞬时占满，选号直接
 // 返回「没有可用账号」——但几百毫秒后就又有空闲号了。这里只多等约 300ms，
 // 让瞬时占满不至于被当成「池子空了」直接 503；真无号时也仅慢 300ms 才失败。
+//
+// 降速闸（poolgate.go）：当该模型滑动窗口内 429 占比偏高时，限制同时在途的
+// 上游尝试数并平滑放行，避免繁忙波峰里 247 个号并发补打放大拥塞。
+// 返回的账号已占用一个降速槽位，调用方在本次尝试结束后必须调用 releaseSlot。
 func (h *Handler) acquireWithGrace(ctx context.Context, tried []string, model, skey string) (*pool.Account, error) {
+	if err := h.acquireBusySlot(ctx, model); err != nil {
+		return nil, err
+	}
 	a, err := h.Pool.Acquire(tried, model, skey)
 	if err == nil {
 		return a, nil
@@ -83,6 +116,7 @@ func (h *Handler) acquireWithGrace(ctx context.Context, tried []string, model, s
 		select {
 		case <-ctx.Done():
 			t.Stop()
+			h.releaseBusySlot(model)
 			return nil, err
 		case <-t.C:
 		}
@@ -90,12 +124,51 @@ func (h *Handler) acquireWithGrace(ctx context.Context, tried []string, model, s
 			return a, nil
 		}
 	}
+	h.releaseBusySlot(model)
 	return nil, err
 }
 
-// busyBackoff 上游类错误换号前的短退避，带 ±50% 抖动，避免并发请求同步撞上游。
+// acquireBusySlot 在全池繁忙降速闸上为一次上游尝试拿槽位；满槽时等待（尊重 ctx）。
+func (h *Handler) acquireBusySlot(ctx context.Context, model string) error {
+	if h.poolGate == nil {
+		return nil
+	}
+	for {
+		wait, ok := h.poolGate.acquire(model)
+		if ok {
+			return nil
+		}
+		if wait <= 0 {
+			wait = 50 * time.Millisecond
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
+// releaseBusySlot 归还降速槽位。
+func (h *Handler) releaseBusySlot(model string) {
+	if h.poolGate != nil {
+		h.poolGate.release(model)
+	}
+}
+
+// noteAttemptOutcome 把一次上游尝试的结果计入全池降速闸（busy=true 只计 429 繁忙）。
+func (h *Handler) noteAttemptOutcome(model string, busy bool) {
+	if h.poolGate != nil {
+		h.poolGate.record(model, busy)
+	}
+}
+
+// busyBackoff 上游类错误换号前的短退避，带 ±50% 抖动；并通过 busyGate 给同一模型
+// 的并发重试错峰排期（见 busygate.go），避免 429 风暴里十几发重试在同一秒一起补打。
 // 尊重请求 ctx：客户端已经断开就不再白等。
-func (h *Handler) busyBackoff(ctx context.Context, attempt int) {
+func (h *Handler) busyBackoff(ctx context.Context, model string, attempt int) {
 	if h.Cfg == nil {
 		return
 	}
@@ -115,6 +188,11 @@ func (h *Handler) busyBackoff(ctx context.Context, attempt int) {
 	// ±50% 抖动
 	if d > 0 {
 		d = time.Duration(float64(d) * (0.5 + rand.Float64()))
+	}
+	// 同一模型的并发重试按间隔错峰出发（spacing 取基础退避的一半）；
+	// 没有并发排队时返回的就是 d，不额外增加延迟。
+	if h.busyGate != nil {
+		d = h.busyGate.reserve(model, d, base/2)
 	}
 	t := time.NewTimer(d)
 	defer t.Stop()
@@ -138,7 +216,10 @@ type attemptTrace struct {
 	mu     sync.Mutex
 	trail  []usage.Attempt
 	lastAt time.Time
-	// started 该次尝试开始时间（account 已占好），finishAttempt 用它算耗时。
+	// started 请求进入网关的时间（withAttemptTrace 挂上时），busy_retry_budget_ms
+	// 用它计算当前请求已经花了多久。
+	started time.Time
+	// lastAt 该次尝试开始时间（account 已占好），finishAttempt 用它算耗时。
 }
 
 func traceFrom(r *http.Request) *attemptTrace {
@@ -154,7 +235,7 @@ func withAttemptTrace(r *http.Request) (*http.Request, *attemptTrace) {
 	if t := traceFrom(r); t != nil {
 		return r, t
 	}
-	t := &attemptTrace{}
+	t := &attemptTrace{started: time.Now()}
 	return r.WithContext(context.WithValue(r.Context(), attemptTraceKey{}, t)), t
 }
 
@@ -286,4 +367,18 @@ func clipAttemptMsg(s string) string {
 		return s
 	}
 	return string(r[:160]) + "…"
+}
+
+// SyncConfigHooks 供面板保存配置后刷新网关侧热参数（目前是 poolGate 降速闸）。
+// 由 main 在装配时注入，避免 server 包反向依赖 panel。
+var configSyncHook func()
+
+// RegisterConfigSync 注册配置变更回调。
+func RegisterConfigSync(fn func()) { configSyncHook = fn }
+
+// NotifyConfigChanged 配置热更新后调用（panel.saveConfig → 这里）。
+func NotifyConfigChanged() {
+	if configSyncHook != nil {
+		configSyncHook()
+	}
 }

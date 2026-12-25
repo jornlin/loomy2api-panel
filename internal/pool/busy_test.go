@@ -204,10 +204,9 @@ func TestAcquireFallbackAllowsBusyCooledButNotMismatchCooled(t *testing.T) {
 	defer p.Close()
 	a := newTestAccount("a", 1000, true)
 	p.Add(a)
-	body := `{"error":{"message":"模型服务当前繁忙，请稍候","type":"rate_limit_error","code":429}}`
-	p.ReportFailure(a, 429, body, "", "m")
+	a.CoolModelBusy("m", 5, 60, "上游繁忙")
 	if !a.ModelBusyCooled("m") {
-		t.Fatal("busy 429 后应处于 busy 模型级冷却")
+		t.Fatal("应处于 busy 模型级冷却")
 	}
 	got, err := p.Acquire(nil, "m", "")
 	if err != nil || got.Name != "a" {
@@ -308,14 +307,41 @@ func TestOverviewCountsBusyModelLocked(t *testing.T) {
 	b := newTestAccount("b", 1000, true)
 	p.Add(a)
 	p.Add(b)
-	body := `{"error":{"message":"模型服务当前繁忙，请稍候","type":"rate_limit_error","code":429}}`
-	p.ReportFailure(a, 429, body, "", "m")
-	p.ReportFailure(b, 429, body, "", "m")
+	a.CoolModelBusy("m", 5, 60, "上游繁忙")
+	b.CoolModelBusy("m", 5, 60, "上游繁忙")
 	if got := p.Overview()["model_busy_accounts"]; got != 2 {
 		t.Fatalf("model_busy_accounts 应为 2，实际 %v", got)
 	}
 	a.ClearModelBusy("m")
 	if got := p.Overview()["model_busy_accounts"]; got != 1 {
 		t.Fatalf("清掉 a 后应为 1，实际 %v", got)
+	}
+}
+
+// TestReportFailureBusyDefaultLeavesAccountUntouched 默认配置下（繁忙冷却关闭）：
+// provider 全局繁忙 429 不摸账号状态——不计失败、不解绑粘性、不写冷却，
+// 避免上游繁忙波峰污染整个号池。
+func TestReportFailureBusyDefaultLeavesAccountUntouched(t *testing.T) {
+	p := New("")
+	defer p.Close()
+	p.SetOptions(Options{ModelBusyCool: 0, BusyCool: 0, StickyTTL: 1800, StickyMaxEntries: 100})
+	a := newTestAccount("a", 1000, true)
+	p.Add(a)
+	p.Sticky().Bind("sess", "a")
+
+	body := `{"error":{"message":"模型服务当前繁忙，请稍候","type":"rate_limit_error","code":429}}`
+	p.ReportFailure(a, 429, body, "sess", "deepseek-v4.1-flash-1214")
+
+	if a.Failures != 0 {
+		t.Errorf("全局繁忙不应计入账号失败数，实际 %d", a.Failures)
+	}
+	if got := p.Sticky().Get("sess"); got != "a" {
+		t.Errorf("全局繁忙不应解绑会话粘性，实际绑定到 %q", got)
+	}
+	if a.ModelCooled("deepseek-v4.1-flash-1214") || a.BusyStreakFor("deepseek-v4.1-flash-1214") != 0 {
+		t.Error("默认不应写账号×模型繁忙冷却/连续计数")
+	}
+	if !a.Healthy() {
+		t.Error("账号不应被冷却")
 	}
 }

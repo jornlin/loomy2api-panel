@@ -56,6 +56,11 @@ type Client struct {
 	KernelIdentity string
 	DeviceIdentity string
 
+	// LegacyHeaders 是否发送 1.x 遗留头（`token` 双写、`loomy-version`）。
+	// 2.0.x 原生客户端只发 Authorization: Bearer，且不再发 loomy-version；
+	// 默认 false 让请求形状更接近原生，减少与官方流量的差异。显式开启可回退。
+	LegacyHeaders bool
+
 	HTTP *http.Client
 }
 
@@ -100,10 +105,13 @@ func (c *Client) Headers(session string, extra map[string]string) http.Header {
 	h.Set("Accept", "application/json")
 	h.Set("Content-Type", "application/json")
 	h.Set("Authorization", "Bearer "+session)
-	// 双写：客户端 provider 用 useSessionAuth，上游两种拼写都接受。
-	h.Set("token", session)
+	// 1.x 遗留头：`token` 双写与 `loomy-version`。2.0.x 原生客户端均不再发送；
+	// 默认不发（LegacyHeaders=false），保持与原生的请求形状一致。
+	if c.LegacyHeaders {
+		h.Set("token", session)
+	}
 	h.Set("traceparent", "00-"+account.RandomHex(16)+"-"+account.RandomHex(8)+"-01")
-	if c.Version != "" {
+	if c.LegacyHeaders && c.Version != "" {
 		h.Set("loomy-version", c.Version)
 	}
 	// 2.0.0 身份头：只在配置了值时发送，空值等于 1.x 行为。

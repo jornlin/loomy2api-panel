@@ -1215,8 +1215,8 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
               <label class="fld"><span class="lb">上游模型网关</span><input name="upstream" placeholder="https://loomyad.xunfei.cn/api/v1"><span class="hint">[重启]</span></label>
               <label class="fld"><span class="lb">讯飞账号服务</span><input name="account_base" placeholder="https://account.xfinfr.com"><span class="hint">[重启]</span></label>
               <label class="fld"><span class="lb">账号 AppID</span><input name="account_appid" placeholder="GM3LOOMY"><span class="hint">[重启] 账号服务请求信封</span></label>
-              <label class="fld"><span class="lb">Loomy 版本号</span><input name="loomy_version" placeholder="2.0.0"><span class="hint">[重启] 上游只检查存在性；2.0.0 客户端已不发此头</span></label>
-              <label class="fld"><span class="lb">X-Loomy-Client</span><input name="x_loomy_client" placeholder="loomy-desktop/2.0.0"><span class="hint">[重启] 2.0 身份头；留空 = 不发送</span></label>
+              <label class="fld"><span class="lb">Loomy 版本号</span><input name="loomy_version" placeholder="2.0.0"><span class="hint">[重启] 2.0.x 原生已不发此头；需 LegacyHeaders 才会发送</span></label>
+              <label class="fld"><span class="lb">X-Loomy-Client</span><input name="x_loomy_client" placeholder="loomy-desktop/2.0.2"><span class="hint">[重启] 对齐当前桌面客户端版本；留空 = 不发送</span></label>
               <label class="fld"><span class="lb">X-Loomy-Kernel / X-Loomy-Device-ID</span>
                 <div class="inline"><input name="x_loomy_kernel" placeholder="如 pi/1.4.0"><input name="x_loomy_device_id" placeholder="设备 ID"></div>
                 <span class="hint">[重启] 留空 = 不发送；格式非法自动忽略</span></label>
@@ -1235,8 +1235,8 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
               <label class="fld"><span class="lb">连续失败熔断阈值</span><input name="breaker_threshold" type="number" min="1"></label>
               <label class="fld"><span class="lb">熔断基础时长（秒）</span><input name="breaker_cooldown_seconds" type="number" min="1"></label>
               <label class="fld"><span class="lb">熔断退避上限（秒）</span><input name="breaker_cooldown_max_seconds" type="number" min="1"></label>
-              <label class="fld"><span class="lb">上游繁忙模型级冷却基数（秒）</span><input name="model_busy_cooldown_seconds" type="number" min="0"><span class="hint">只锁「该号 × 该模型」，连续繁忙逐次加倍；0 = 关闭</span></label>
-              <label class="fld"><span class="lb">上游繁忙模型级冷却上限（秒）</span><input name="model_busy_cooldown_max_seconds" type="number" min="0"><span class="hint">默认 60</span></label>
+              <label class="fld"><span class="lb">上游繁忙模型级冷却基数（秒）</span><input name="model_busy_cooldown_seconds" type="number" min="0"><span class="hint">默认 0 = 关闭（该 429 是 provider 全局拥塞，由共享闸门错峰重试，不再罚账号）；>0 才启用旧版「该号 × 该模型」冷却</span></label>
+              <label class="fld"><span class="lb">上游繁忙模型级冷却上限（秒）</span><input name="model_busy_cooldown_max_seconds" type="number" min="0"><span class="hint">默认 60（仅上一项 >0 时生效）</span></label>
             </div>
             <h4 class="sub">调度与存储</h4>
             <div class="grid3">

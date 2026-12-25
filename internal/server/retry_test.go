@@ -200,3 +200,46 @@ func TestRetryStopsWhenClientGone(t *testing.T) {
 		t.Errorf("客户端断开后仍调用了 %d 次上游，期望 ≤3", len(fs.seen))
 	}
 }
+
+// TestUpstreamBusySetsRetryAfter 最终透出的 429 补 Retry-After，方便 SDK 退避后再试。
+func TestUpstreamBusySetsRetryAfter(t *testing.T) {
+	busy := `{"error":{"message":"模型服务当前繁忙，请稍候","type":"rate_limit_error","code":429}}`
+	fs := newFakeUpstream(t, jsonHandler(429, busy))
+	h, _ := newRetryHandler(t, 4, fs.srv.URL, func(c *config.Config) {
+		c.MaxRetries = 0
+		c.BusyRetries = 0
+	})
+
+	w := postChat(t, h)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("状态码 %d，期望 429；body=%s", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get("Retry-After"); got != "2" {
+		t.Errorf("Retry-After = %q，期望 2", got)
+	}
+}
+
+// TestBusyRetryBudgetStopsEarly busy_retry_budget_ms 用尽后即使还有尝试次数也停止重试，
+// 避免错峰排队 + 多次重试把请求拖进调用方 60s 超时。
+func TestBusyRetryBudgetStopsEarly(t *testing.T) {
+	busy := `{"error":{"message":"模型服务当前繁忙，请稍候","type":"rate_limit_error","code":429}}`
+	slowBusy := func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(5 * time.Millisecond)
+		jsonHandler(429, busy)(w, r)
+	}
+	fs := newFakeUpstream(t, slowBusy)
+	h, _ := newRetryHandler(t, 8, fs.srv.URL, func(c *config.Config) {
+		c.MaxRetries = 1
+		c.BusyRetries = 10
+		c.BusyRetryDelayMS = 0
+		c.BusyRetryBudgetMS = 1 // 1ms：首次尝试 5ms 后预算已耗尽
+	})
+
+	w := postChat(t, h)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("状态码 %d，期望 429；body=%s", w.Code, w.Body.String())
+	}
+	if len(fs.seen) != 1 {
+		t.Errorf("时间预算耗尽后应停止重试：上游被调用 %d 次，期望 1", len(fs.seen))
+	}
+}

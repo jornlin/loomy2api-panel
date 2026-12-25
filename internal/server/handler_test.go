@@ -191,15 +191,16 @@ func TestUpstreamHeadersRequired(t *testing.T) {
 	if auth := got.Header.Get("Authorization"); auth != "Bearer sess-1" {
 		t.Errorf("Authorization = %q", auth)
 	}
-	if tok := got.Header.Get("token"); tok != "sess-1" {
-		t.Errorf("token 头 = %q（客户端 useSessionAuth 双写）", tok)
+	// 2.0.x 原生客户端只发 Bearer：默认不再双写 token / loomy-version 遗留头。
+	if tok := got.Header.Get("token"); tok != "" {
+		t.Errorf("token 头默认不应发送（2.0.x 原生形状），实际 %q", tok)
 	}
 	tp := got.Header.Get("traceparent")
 	if !strings.HasPrefix(tp, "00-") {
 		t.Errorf("traceparent 缺失或格式不对: %q（缺它上游会挂死到超时）", tp)
 	}
-	if v := got.Header.Get("loomy-version"); v == "" {
-		t.Error("loomy-version 头缺失")
+	if v := got.Header.Get("loomy-version"); v != "" {
+		t.Errorf("loomy-version 默认不应发送，实际 %q", v)
 	}
 }
 

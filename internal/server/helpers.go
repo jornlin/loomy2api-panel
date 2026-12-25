@@ -47,6 +47,11 @@ func writeAnthropicErr(w http.ResponseWriter, status int, msg string) {
 	case http.StatusTooManyRequests:
 		kind = "rate_limit_error"
 	}
+	if status == http.StatusTooManyRequests {
+		// 上游繁忙 429 没有 Retry-After；给调用方一个 2s 的建议退避，
+		// 让 SDK 的 429 退避有依据，而不是立刻重试又撞上同一波拥塞。
+		w.Header().Set("Retry-After", "2")
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	writeJSON(w, map[string]any{

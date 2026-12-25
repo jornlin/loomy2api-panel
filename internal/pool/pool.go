@@ -41,11 +41,10 @@ type Options struct {
 	DeadModelTTL time.Duration
 	// ModelMismatchRetries 因模型回落额外重试的次数（0 = 走 max_retries）。
 	ModelMismatchRetries int
-	// BusyCool 上游服务级繁忙（全局 429）时给该账号的极短冷却。
-	// 这类错误与账号无关，长时间冻号会把整个池子打空；0 = 不冷却。
+	// BusyCool 上游服务级繁忙（全局 429）时给该账号的极短冷却（旧机制，默认 0 关闭）。
 	BusyCool float64
-	// ModelBusyCool 上游繁忙 429 的「账号 × 模型」级冷却基数（秒）：连续繁忙时按
-	// busyStreak 有界指数退避，封顶 ModelBusyCoolMax；0 = 关闭该机制（退回全局短冷却）。
+	// ModelBusyCool 上游繁忙 429 的「账号 × 模型」级冷却基数（秒）：旧机制，默认 0 关闭
+	// （上游繁忙是 provider 全局拥塞，重试/错峰由 server 层 busyGate 负责）。
 	ModelBusyCool float64
 	// ModelBusyCoolMax 繁忙模型级冷却上限（秒）。
 	ModelBusyCoolMax float64
@@ -73,8 +72,8 @@ func DefaultOptions() Options {
 		StickyTTL:        1800,
 		StickyMaxEntries: 2000,
 
-		BusyCool:             3,
-		ModelBusyCool:        5,
+		BusyCool:             0,
+		ModelBusyCool:        0,
 		ModelBusyCoolMax:     60,
 		ModelUnavailableCool: 90,
 
@@ -652,6 +651,29 @@ func (p *Pool) ReportFailure(a *Account, status int, body, sessionKey, model str
 		return
 	}
 
+	// 429「模型服务当前繁忙」是上游 provider（iflytek-spark-loomy-2）的全局拥塞，
+	// 与账号无关：2026-12-25 实测同一波繁忙里 9~15 个不同账号、不同模型、不同
+	// 客户端全部 429；空闲窗口里同账号 6 并发 + 不同账号 10 并发共 19 个请求全 200。
+	// 因此默认**完全不碰账号状态**（不计失败、不解绑会话粘性、不写 busyStreak/模型
+	// 冷却）——否则每一波上游繁忙都会把全池账号的失败率/冷却状态污染一遍，且繁忙
+	// 结束后账号仍被锁几十秒。重试与错峰交给 server 层 busyGate。
+	// 只有显式配置了 model_busy_cooldown_seconds / busy_cooldown_seconds > 0 时，
+	// 才保留旧版账号级繁忙冷却（默认均为 0）。
+	if class == FaultUpstreamBusy {
+		cooled := false
+		if opts.ModelBusyCool > 0 && model != "" {
+			a.CoolModelBusy(model, opts.ModelBusyCool, opts.ModelBusyCoolMax, truncate(body, 120))
+			cooled = true
+		} else if opts.BusyCool > 0 {
+			a.Cool(opts.BusyCool, CoolSoft, truncate(body, 120))
+			cooled = true
+		}
+		if cooled {
+			p.dirty.Store(true)
+		}
+		return
+	}
+
 	a.Failures++
 	a.SetLastError(fmt.Sprintf("http %d: %s", status, truncate(body, 160)))
 	p.dirty.Store(true)
@@ -671,20 +693,6 @@ func (p *Pool) ReportFailure(a *Account, status int, body, sessionKey, model str
 		// 不罚账号（旧实现走 FaultModelLimit → 600s，一个上游抖动就把
 		// 全池账号在该模型上锁死 10 分钟）。
 		a.CoolModel(model, opts.ModelUnavailableCool, "上游模型暂不可用")
-	case FaultUpstreamBusy:
-		// 上游繁忙 429（「模型服务当前繁忙」）：不是账号的错，但也不是完全与账号无关 ——
-		// 同一模型下各号的在台次数/相位不同，撞到一批忙号时只需要把刚忙的「账号 × 模型」
-		// 短暂冷却再换下一个号，而不是罚整号（整号冻结 600s 会把全池账号冻干 → 全线 503）。
-		//
-		// 2026-12-22 实测：单次失败请求连撞 9 个忙号（约 2.3s）后 429 退出。模型级忙冷却用
-		// 「连续命中指数退避、封顶 ModelBusyCoolMax」把刚忙的「号 × 模型」暂时移出选号，
-		// 等上游负载回落再放回；该账号仍可正常接其它模型。
-		if opts.ModelBusyCool > 0 && model != "" {
-			a.CoolModelBusy(model, opts.ModelBusyCool, opts.ModelBusyCoolMax, truncate(body, 120))
-		} else if opts.BusyCool > 0 {
-			// 兼容路径：没启用模型级繁忙冷却（或请求没带 model）时，退回整号极短冷却。
-			a.Cool(opts.BusyCool, CoolSoft, truncate(body, 120))
-		}
 	case FaultRateLimit:
 		a.CoolSoft(opts.SoftRateBase, opts.SoftRateMax, truncate(body, 120), ResetAtFromBody(body))
 		// 备注：此刻「账号整体」软冷却，其它模型也一并暂停 —— 429 非繁忙类是否账号级
