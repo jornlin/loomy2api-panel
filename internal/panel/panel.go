@@ -22,6 +22,7 @@ import (
 	"github.com/misakano7545/loomy2api-panel/internal/config"
 	"github.com/misakano7545/loomy2api-panel/internal/httpauth"
 	"github.com/misakano7545/loomy2api-panel/internal/pool"
+	"github.com/misakano7545/loomy2api-panel/internal/proxy"
 	"github.com/misakano7545/loomy2api-panel/internal/server"
 	"github.com/misakano7545/loomy2api-panel/internal/upstream"
 	"github.com/misakano7545/loomy2api-panel/internal/usage"
@@ -64,6 +65,16 @@ type Panel struct {
 	// 完整响应在弹窗里。测活本身会写台账，不需要再落一份盘。
 	probeMu sync.Mutex
 	probes  map[string]probeMemo
+
+	// 短效代理池（可选，nil = 未启用/未配置供应商）：面板「代理池」视图与运维接口用。
+	proxyPool     *proxy.Pool
+	proxyProvider *proxy.KuaidailiProvider
+}
+
+// SetProxyPool 注入代理池与供应商（main 在构造 panel 后调用；nil 表示未启用）。
+func (p *Panel) SetProxyPool(pool *proxy.Pool, prov *proxy.KuaidailiProvider) {
+	p.proxyPool = pool
+	p.proxyProvider = prov
 }
 
 // New 构造面板。
@@ -137,6 +148,10 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/requests", p.withAuth(p.requests))
 	p.mux.HandleFunc("GET /panel/api/config", p.withAuth(p.getConfig))
 	p.mux.HandleFunc("POST /panel/api/config", p.withAuth(p.saveConfig))
+	// 短效代理池：运行态视图 / 刷新供应商余额 / 生命周期日志。
+	p.mux.HandleFunc("GET /panel/api/proxy/status", p.withAuth(p.proxyStatus))
+	p.mux.HandleFunc("POST /panel/api/proxy/balance", p.withAuth(p.proxyRefreshBalance))
+	p.mux.HandleFunc("GET /panel/api/proxy/events", p.withAuth(p.proxyEvents))
 }
 
 // ServeHTTP 挂载到 /panel/。
@@ -354,10 +369,31 @@ func (p *Panel) saveConfig(w http.ResponseWriter, r *http.Request) {
 			delete(patch, "api_keys")
 		}
 	}
+	// 代理池凭据脱敏回传还原：Public 返回占位符，面板整表保存会把占位符写回，
+	// 这里在落盘前用当前真实值还原（只对「占位符」还原，用户显式清空不拦）。
+	// 同时把 patch 里的 proxy_pool 合并到当前值上：Save 对顶层键是整值替换，
+	// 部分字段的 patch（如只改 provider）若不合并会丢掉其它字段。
+	if pp, ok := patch["proxy_pool"].(map[string]any); ok {
+		merged := proxyPoolToMap(p.cfg.ProxyPool)
+		for k, v := range pp {
+			merged[k] = v
+		}
+		restoreMaskedSecret(merged, "secret_key", p.cfg.ProxyPool.SecretKey)
+		restoreMaskedSecret(merged, "password", p.cfg.ProxyPool.Password)
+		patch["proxy_pool"] = merged
+	}
 	restart, err := p.cfg.Save(patch)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	// 代理池配置热生效：凭据与容量参数走 ApplyConfig；provider 变了需重启（restart 已报）。
+	if p.proxyPool != nil {
+		p.proxyPool.ApplyConfig(ProxyConfigOf(p.cfg))
+		if p.proxyProvider != nil {
+			p.proxyProvider.UpdateConfig(p.cfg.ProxyPool.SecretID, p.cfg.ProxyPool.SecretKey,
+				p.cfg.ProxyPool.OrderID, p.cfg.ProxyPool.Username, p.cfg.ProxyPool.Password)
+		}
 	}
 	// 池参数热生效
 	p.pool.SetOptions(poolOptions(p.cfg))
@@ -924,9 +960,8 @@ func poolOptions(cfg *config.Config) pool.Options {
 		DeadModelTTL:        time.Duration(cfg.DeadModelTTLDays) * 24 * time.Hour,
 
 		ModelMismatchRetries: cfg.ModelMismatchRetries,
-		BusyCool:             float64(cfg.BusyCooldownSeconds),
-		ModelBusyCool:        float64(cfg.ModelBusyCooldownSeconds),
-		ModelBusyCoolMax:     float64(cfg.ModelBusyCooldownMaxSeconds),
+		BusyLadder:           cfg.BusyLadder,
+		BusyRateAvoid:        60,
 		ModelUnavailableCool: float64(cfg.ModelUnavailableCooldownSeconds),
 		AutoPauseLowQuality:  cfg.AutoPauseLowQuality,
 		QualityFallbackMin:   cfg.QualityFallbackMin,

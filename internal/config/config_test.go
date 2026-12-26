@@ -383,16 +383,13 @@ func TestExampleConfigFileLoads(t *testing.T) {
 	}
 }
 
-// TestFallbackModels 兜底模型表非空且 id 带 provider 前缀。
+// TestFallbackModels 兜底模型表非空、id 非空（对齐上游裸 id；上游 /models 失败时用）。
 func TestFallbackModels(t *testing.T) {
 	list := FallbackModels()
 	if len(list) == 0 {
 		t.Fatal("兜底模型表为空")
 	}
 	for _, m := range list {
-		if !strings.Contains(m.ID, "/") {
-			t.Errorf("模型 id 应带 provider 前缀（上游形态 provider/model）: %q", m.ID)
-		}
 		if m.ID == "" {
 			t.Error("模型 id 不能为空")
 		}

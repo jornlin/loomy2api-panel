@@ -63,15 +63,14 @@ var DeviceIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,63}$`)
 // 形如 loomy-desktop/2.0.0、pi/1.4.0。设备 ID 另用 DeviceIDPattern 的严格口径。
 var IdentityValuePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~/-]{0,127}$`)
 
-// 默认模型目录（上游 /models 失败时的兜底）。
+// 默认模型目录（上游 /models 失败时的兜底）：对齐当前上游 /v1/models 的裸 id
+// （2026-12 实测：上游已不再返回 imodel/ 前缀）。
 var fallbackModels = []Model{
-	{ID: "imodel/spark-x", Name: "Spark X2.5 (x0.1)", Multiplier: 0.1, ContextLength: 1048576},
-	{ID: "imodel/GLM-5.3-Flash", Name: "GLM 5.3 Flash (x0.8)", Multiplier: 0.8, ContextLength: 1048576},
-	{ID: "imodel/deepseek-v4-flash-0731", Name: "DeepSeek V4 Flash 0731 (x3.0)", Multiplier: 3.0, ContextLength: 1048576},
-	{ID: "imodel/mimo-v2.5", Name: "MiMo V2.5 (x3.3)", Multiplier: 3.3, ContextLength: 1048576},
-	{ID: "imodel/MiniMax-M3", Name: "MiniMax M3 (x4.0)", Multiplier: 4.0, ContextLength: 1048576},
-	{ID: "imodel/Kimi-k2.6", Name: "Kimi k2.6 (x6.5)", Multiplier: 6.5, ContextLength: 262144},
-	{ID: "imodel/qwen-3.8-max", Name: "Qwen 3.8 Max (x12.0)", Multiplier: 12.0, ContextLength: 1000000},
+	{ID: "spark-x2.6", Name: "Spark X2.6", ContextLength: 1048576},
+	{ID: "deepseek-v4.1-flash-1214", Name: "DeepSeek V4.1 Flash 1214", ContextLength: 1000000},
+	{ID: "Hy4-Flash", Name: "Hy4.1 Flash", ContextLength: 1000000},
+	{ID: "GLM-5.3-Flash", Name: "GLM 5.3 Flash", ContextLength: 1048576},
+	{ID: "qwen3.8-flash", Name: "Qwen 3.8 Flash", ContextLength: 1000000},
 }
 
 // Model 上游模型目录条目。
@@ -101,6 +100,50 @@ type Model struct {
 // 模型当对话模型选时，网关不该让上游用 404 来告知我们自己目录里写着的事。
 func (m Model) IsImage() bool { return strings.EqualFold(m.Type, "image") }
 
+// ProxyPoolConfig 短效代理池配置（与 xiaohuanxiong2api-panel 的 proxy.Config 同名同默认）。
+type ProxyPoolConfig struct {
+	Enabled  bool   `json:"enabled"`
+	Provider string `json:"provider"` // kuaidaili（私密代理）| none
+	// 快代理凭据（控制台 → API 安全 / 订单管理）
+	SecretID  string `json:"secret_id"`
+	SecretKey string `json:"secret_key"`
+	OrderID   string `json:"order_id"`
+	// 代理鉴权用户名/密码（私密代理默认用户名密码；也可留空用 IP 白名单）
+	Username string `json:"username"`
+	Password string `json:"password"`
+	// DirectMaxConcurrency 原生直连容量：在飞并发低于该值时不取 IP。
+	DirectMaxConcurrency int `json:"direct_max_concurrency"`
+	// IPCapacityConcurrency 单个代理 IP 的并发承载能力（用于算需要几个 IP）。
+	IPCapacityConcurrency int `json:"ip_capacity_concurrency"`
+	// MaxIPs 同时在线的最大 IP 数（0 = 不限制，受供应商配额兜底）。
+	MaxIPs int `json:"max_ips"`
+	// TTLSeconds 单个 IP 预期寿命（未拿到真实到期时间时的兜底）。
+	TTLSeconds int `json:"ttl_seconds"`
+	// CheckIntervalSeconds 主动验活间隔（0 = 关闭）。
+	CheckIntervalSeconds int `json:"check_interval_seconds"`
+	// ProbeURL 本地验活探测地址（供应商无验活接口时兜底）；空 = 不探测。
+	ProbeURL string `json:"probe_url"`
+	// AccountsPerIP 账号—IP 固定分组（>0 启用稳定分组；0 = 按账号哈希直接选 IP）。
+	AccountsPerIP int `json:"accounts_per_ip"`
+	// FallbackDirect 代理全失效（无可用 IP）时是否回退原生直连；false = 返回 503。
+	FallbackDirect bool `json:"fallback_direct"`
+}
+
+// DefaultProxyPool 经济模式默认：低峰直连（≤10 并发），超阈值才取 IP，
+// 单 IP 按 18 并发估算，最多 8 个 IP，TTL 2h，每 60s 验活，40 号/IP。
+func DefaultProxyPool() ProxyPoolConfig {
+	return ProxyPoolConfig{
+		Provider:              "kuaidaili",
+		DirectMaxConcurrency:  10,
+		IPCapacityConcurrency: 18,
+		MaxIPs:                8,
+		TTLSeconds:            7200,
+		CheckIntervalSeconds:  60,
+		AccountsPerIP:         40,
+		FallbackDirect:        true,
+	}
+}
+
 // Config 全量配置。字段名即 config.json 的键名（独立结构体便于面板表单绑定）。
 //
 // 标了 `json:"-"` 的字段是**已失效的遗留项**：没有任何运行时代码读取它们，
@@ -114,7 +157,6 @@ type Config struct {
 	ImageTagModels []string `json:"image_tag_models"`
 	AuthDir        string   `json:"auth_dir"`
 	StateFile      string   `json:"state_file"`
-	LogDir         string   `json:"log_dir"`
 
 	Upstream      string `json:"upstream"`
 	AccountBase   string `json:"account_base"`
@@ -132,6 +174,10 @@ type Config struct {
 	// 让请求形状与原生流量可区分（见 docs/LOOMY-RISK-ANALYSIS.md §3.3）。显式 true 回退。
 	LegacyHeaders bool   `json:"legacy_headers"`
 	Proxy         string `json:"proxy"`
+	// ProxyPool 短效代理池（按需弹性：低峰直连，并发超阈值才取 IP）。
+	// JSON 键用 proxy_pool 而不是 proxy：旧配置里 proxy 是字符串（全局出口代理），
+	// 键名冲突会让反序列化失败；两套配置并存、互不干扰。
+	ProxyPool ProxyPoolConfig `json:"proxy_pool"`
 
 	DefaultModel  string `json:"default_model"`
 	StripPrefix   bool   `json:"strip_model_prefix"`
@@ -151,33 +197,29 @@ type Config struct {
 	// 上游生成时间；防止并发繁忙时错峰排队 + 15 次尝试把请求拖进客户端超时。
 	BusyRetryBudgetMS int `json:"busy_retry_budget_ms"`
 	// PoolBusyThrottle 全池级「上游繁忙」动态降速开关（默认开）：按模型滑动窗口
-	// 统计 429 占比，只有偏高时才把该模型的并发上游尝试上限降档（健康态不限并发；
-	// 半速 = max_concurrent/2，默认 4；最低 = min_concurrent，默认 1 + 平滑间隔），
-	// 避免繁忙波峰里 247 个号并发补打把拥塞放大。
+	// 统计「上游不健康占比」（429 繁忙 + 5xx/传输故障 ÷ busy+fault+200 成功；
+	// 模型回落/客户端取消/业务 400 不计入分母），只有偏高时才把该模型的并发上游
+	// 尝试上限降档（健康态不限并发；半速 = max_concurrent/2，默认 4；
+	// 最低 = min_concurrent，默认 1 + 平滑间隔），避免繁忙波峰里 247 个号并发补打。
 	PoolBusyThrottle bool `json:"pool_busy_throttle"`
 	// PoolBusyThrottleWindowSeconds 统计窗口（秒，默认 60）。
 	PoolBusyThrottleWindowSeconds int `json:"pool_busy_throttle_window_seconds"`
 	// PoolBusyThrottleMinSamples 窗口内最少样本数（默认 12），不足不降速。
 	PoolBusyThrottleMinSamples int `json:"pool_busy_throttle_min_samples"`
-	// PoolBusyThrottleLowRatio 429 占比达到该值即降到半速（默认 0.25）。
+	// PoolBusyThrottleLowRatio 上游不健康占比达到该值即降到半速（默认 0.25）。
 	PoolBusyThrottleLowRatio float64 `json:"pool_busy_throttle_low_ratio"`
-	// PoolBusyThrottleHighRatio 429 占比达到该值即降到最低速（默认 0.60）。
+	// PoolBusyThrottleHighRatio 上游不健康占比达到该值即降到最低速（默认 0.60）。
 	PoolBusyThrottleHighRatio float64 `json:"pool_busy_throttle_high_ratio"`
 	// PoolBusyThrottleMaxConcurrent 降档基准并发（半速上限 = 该值/2，默认 8 → 4；
 	// 0 = 关闭降速闸，健康态始终不限并发）。
 	PoolBusyThrottleMaxConcurrent int `json:"pool_busy_throttle_max_concurrent"`
 	// PoolBusyThrottleMinConcurrent 单模型最低并发上限（默认 1）。
 	PoolBusyThrottleMinConcurrent int `json:"pool_busy_throttle_min_concurrent"`
-	// BusyCooldownSeconds 上游全局繁忙（如 429「模型服务当前繁忙」）的旧口径：
-	// 给该账号的极短冷却。默认 0 = 关闭：实测该 429 是 provider 全局拥塞，
-	// 与账号无关，默认不再罚账号；仅显式设为 >0 时才启用账号级冷却。
-	BusyCooldownSeconds int `json:"busy_cooldown_seconds"`
-	// ModelBusyCooldownSeconds 上游繁忙 429（「模型服务当前繁忙」）的「账号 × 模型」级
-	// 冷却基数（秒）。默认 0 = 关闭（由 server 层 busyGate 共享错峰）；显式 >0
-	// 时保留旧版账号×模型级指数冷却。
-	ModelBusyCooldownSeconds int `json:"model_busy_cooldown_seconds"`
-	// ModelBusyCooldownMaxSeconds 繁忙模型级冷却上限（秒）。
-	ModelBusyCooldownMaxSeconds int `json:"model_busy_cooldown_max_seconds"`
+	// BusyLadder 上游繁忙 429（「模型服务当前繁忙」）的「账号 × 模型」级递增退避阶梯
+	// 开关（默认开）：首次 15s，连续命中逐级升到 12h，成功一次清零；同一窗口内重复
+	// 命中不升档；退避到期做半开探测（同号同模型只放 1 个并发）。避免换号重试把
+	// 429 反复打在同一批被限流的号上。false = 退回旧行为（只由 busyGate 错峰，不碰账号）。
+	BusyLadder bool `json:"busy_ladder"`
 	// ModelUnavailableCooldownSeconds 上游「该模型服务暂时不可用」时的模型级冷却。
 	ModelUnavailableCooldownSeconds int `json:"model_unavailable_cooldown_seconds"`
 	// 非流式且 max_tokens ≥ 该值时，内部改走流式再聚合：上游对长时间无响应的
@@ -280,9 +322,13 @@ type Config struct {
 // 它们曾出现在 config.json 与面板表单里，但没有任何运行时代码读取。
 // 加载时从文件中剥离并在日志里提示一次，避免操作者以为改了它有效果。
 var DeprecatedKeys = []string{
-	"identity_mode",        // 身份模式固定为「每号一套设备身份」
-	"sessions_from_client", // 镜像客户端会话头的能力从未实现
-	"log_client_info",      // 请求来源记录始终开启；无开关
+	"identity_mode",                   // 身份模式固定为「每号一套设备身份」
+	"sessions_from_client",            // 镜像客户端会话头的能力从未实现
+	"log_client_info",                 // 请求来源记录始终开启；无开关
+	"log_dir",                         // 从未被读取：日志只写 stderr + 面板环形缓冲
+	"busy_cooldown_seconds",           // 旧版账号级繁忙冷却；已改走 busy_ladder 递增退避阶梯
+	"model_busy_cooldown_seconds",     // 旧版繁忙指数退避基数；已改走 busy_ladder 递增退避阶梯
+	"model_busy_cooldown_max_seconds", // 旧版繁忙退避上限；阶梯顶固定 12h
 }
 
 // saveMu 配置文件的写盘互斥（包级：Save 会整体替换 Config，实例级锁无从复制）。
@@ -294,7 +340,6 @@ func Defaults() *Config {
 		Listen:    DefaultListen,
 		AuthDir:   "./auths",
 		StateFile: "./data/state.json",
-		LogDir:    "./logs",
 
 		Upstream:       DefaultModelBase,
 		AccountBase:    DefaultAccountBase,
@@ -303,7 +348,7 @@ func Defaults() *Config {
 		ClientIdentity: DefaultClientIdentity,
 		LegacyHeaders:  false,
 
-		DefaultModel:  "imodel/deepseek-v4-flash-0731",
+		DefaultModel:  "deepseek-v4.1-flash-1214",
 		StripPrefix:   true,
 		TimeoutSecond: 3600,
 		MaxRetries:    2,
@@ -318,9 +363,7 @@ func Defaults() *Config {
 		PoolBusyThrottleHighRatio:       0.60,
 		PoolBusyThrottleMaxConcurrent:   8,
 		PoolBusyThrottleMinConcurrent:   1,
-		BusyCooldownSeconds:             0,
-		ModelBusyCooldownSeconds:        0,
-		ModelBusyCooldownMaxSeconds:     60,
+		BusyLadder:                      true,
 		ModelUnavailableCooldownSeconds: 90,
 
 		KeepaliveMinTokens:    1500,
@@ -359,6 +402,7 @@ func Defaults() *Config {
 		QualityFallbackRate:          0.3,
 		UsageMaxEntries:              50000,
 		LogRequests:                  true,
+		ProxyPool:                    DefaultProxyPool(),
 	}
 }
 
@@ -456,7 +500,6 @@ var envMap = map[string]string{
 	"LOOMY_BUSY_RETRIES":            "busy_retries",
 	"LOOMY_BUSY_RETRY_DELAY_MS":     "busy_retry_delay_ms",
 	"LOOMY_BUSY_RETRY_BUDGET_MS":    "busy_retry_budget_ms",
-	"LOOMY_BUSY_COOLDOWN":           "busy_cooldown_seconds",
 	"LOOMY_PANEL_OFF":               "", // 占位：不接受
 }
 
@@ -474,11 +517,33 @@ func (c *Config) applyEnv() {
 			changed = true
 		}
 	}
-	if !changed {
-		return
+	// 代理池嵌套键的特殊环境变量（envMap 是扁平映射，表达不了 proxy_pool.*）。
+	// 覆盖前先把 m 合并回 c 再改结构体字段，避免两次反序列化互相覆盖。
+	if changed {
+		buf, _ = json.Marshal(m)
+		_ = json.Unmarshal(buf, c)
 	}
-	buf, _ = json.Marshal(m)
-	_ = json.Unmarshal(buf, c)
+
+	// proxy_pool 段：仅覆盖显式设置了的环境变量（空字符串不算设置）。
+	// 独立于上面的 changed 判断：只设了 proxy_pool 环境变量时也要生效。
+	for env, apply := range map[string]func(*Config, string){
+		"LOOMY_PROXY_POOL_ENABLED":         func(c *Config, v string) { c.ProxyPool.Enabled = coerce(false, v).(bool) },
+		"LOOMY_PROXY_POOL_PROVIDER":        func(c *Config, v string) { c.ProxyPool.Provider = v },
+		"LOOMY_PROXY_POOL_SECRET_ID":       func(c *Config, v string) { c.ProxyPool.SecretID = v },
+		"LOOMY_PROXY_POOL_SECRET_KEY":      func(c *Config, v string) { c.ProxyPool.SecretKey = v },
+		"LOOMY_PROXY_POOL_USERNAME":        func(c *Config, v string) { c.ProxyPool.Username = v },
+		"LOOMY_PROXY_POOL_PASSWORD":        func(c *Config, v string) { c.ProxyPool.Password = v },
+		"LOOMY_PROXY_POOL_MAX_IPS":         func(c *Config, v string) { c.ProxyPool.MaxIPs = int(coerce(float64(0), v).(float64)) },
+		"LOOMY_PROXY_POOL_DIRECT_MAX":      func(c *Config, v string) { c.ProxyPool.DirectMaxConcurrency = int(coerce(float64(0), v).(float64)) },
+		"LOOMY_PROXY_POOL_IP_CAPACITY":     func(c *Config, v string) { c.ProxyPool.IPCapacityConcurrency = int(coerce(float64(0), v).(float64)) },
+		"LOOMY_PROXY_POOL_TTL_SECONDS":     func(c *Config, v string) { c.ProxyPool.TTLSeconds = int(coerce(float64(0), v).(float64)) },
+		"LOOMY_PROXY_POOL_ACCOUNTS_PER_IP": func(c *Config, v string) { c.ProxyPool.AccountsPerIP = int(coerce(float64(0), v).(float64)) },
+		"LOOMY_PROXY_POOL_FALLBACK_DIRECT": func(c *Config, v string) { c.ProxyPool.FallbackDirect = coerce(true, v).(bool) },
+	} {
+		if v, ok := os.LookupEnv(env); ok && v != "" {
+			apply(c, v)
+		}
+	}
 }
 
 // coerce 按既有值类型把环境变量字符串转成对应类型。
@@ -604,18 +669,6 @@ func (c *Config) normalize() {
 	if c.PoolBusyThrottleMaxConcurrent > 0 && c.PoolBusyThrottleMinConcurrent > c.PoolBusyThrottleMaxConcurrent {
 		c.PoolBusyThrottleMinConcurrent = c.PoolBusyThrottleMaxConcurrent
 	}
-	if c.BusyCooldownSeconds < 0 {
-		c.BusyCooldownSeconds = 0
-	}
-	if c.ModelBusyCooldownSeconds < 0 {
-		c.ModelBusyCooldownSeconds = 0
-	}
-	if c.ModelBusyCooldownMaxSeconds < 0 {
-		c.ModelBusyCooldownMaxSeconds = 0
-	}
-	if c.ModelBusyCooldownMaxSeconds < c.ModelBusyCooldownSeconds {
-		c.ModelBusyCooldownMaxSeconds = c.ModelBusyCooldownSeconds
-	}
 	if c.ModelUnavailableCooldownSeconds < 0 {
 		c.ModelUnavailableCooldownSeconds = 0
 	}
@@ -635,7 +688,7 @@ func (c *Config) normalize() {
 		c.BreakerThreshold = 5
 	}
 	if c.DefaultModel == "" {
-		c.DefaultModel = "imodel/deepseek-v4-flash-0731"
+		c.DefaultModel = "deepseek-v4.1-flash-1214"
 	}
 	if c.ModelMismatchCooldownSeconds < 0 {
 		c.ModelMismatchCooldownSeconds = 0
@@ -654,6 +707,26 @@ func (c *Config) normalize() {
 	}
 	if c.QualityFallbackRate <= 0 || c.QualityFallbackRate > 1 {
 		c.QualityFallbackRate = 0.3
+	}
+	// 代理池：非法值夹取到安全默认（与源实现 normalize 一致）；FallbackDirect 是
+	// 布尔缺省 true——JSON 缺键时保留默认值，显式 false 则保持 false。
+	if c.ProxyPool.Provider == "" {
+		c.ProxyPool.Provider = "kuaidaili"
+	}
+	if c.ProxyPool.DirectMaxConcurrency < 0 {
+		c.ProxyPool.DirectMaxConcurrency = 0
+	}
+	if c.ProxyPool.IPCapacityConcurrency <= 0 {
+		c.ProxyPool.IPCapacityConcurrency = 18
+	}
+	if c.ProxyPool.TTLSeconds <= 0 {
+		c.ProxyPool.TTLSeconds = 7200
+	}
+	if c.ProxyPool.MaxIPs < 0 {
+		c.ProxyPool.MaxIPs = 0
+	}
+	if c.ProxyPool.AccountsPerIP < 0 {
+		c.ProxyPool.AccountsPerIP = 0
 	}
 }
 
@@ -752,6 +825,22 @@ func (c *Config) Save(patch map[string]any) ([]string, error) {
 		}
 		restart = append(restart, k)
 	}
+	// 嵌套键：代理池 provider 变了才需要重启（切换供应商才重新构造 provider）。
+	// 旧值优先取磁盘文件里的 proxy_pool.provider；文件里没有该段（旧配置）时回落到
+	// 内存当前值 c.ProxyPool.Provider —— 否则首次保存带 proxy_pool 的配置会误报重启。
+	if pp, ok := patch["proxy_pool"].(map[string]any); ok {
+		if nv, ok := pp["provider"].(string); ok {
+			ov := c.ProxyPool.Provider
+			if op, ok := before["proxy_pool"].(map[string]any); ok {
+				if s, ok := op["provider"].(string); ok && s != "" {
+					ov = s
+				}
+			}
+			if nv != ov {
+				restart = append(restart, "proxy_pool.provider")
+			}
+		}
+	}
 
 	// 保留互斥锁指针，其余整体替换。
 	path := c.path
@@ -761,7 +850,7 @@ func (c *Config) Save(patch map[string]any) ([]string, error) {
 }
 
 // restartKeys 改动后需要重启进程才生效的装配期字段。
-var restartKeys = []string{"listen", "auth_dir", "state_file", "upstream", "account_base", "workspace_base", "log_dir",
+var restartKeys = []string{"listen", "auth_dir", "state_file", "upstream", "account_base", "workspace_base",
 	// 上游客户端在 main 里只装配一次（loomy_version 与 2.0.0 身份头都在装配期写入），
 	// 面板改这些必须重启，否则会显示「已保存」但实际不生效。
 	"loomy_version", "x_loomy_client", "x_loomy_kernel", "x_loomy_device_id", "legacy_headers",
@@ -779,8 +868,26 @@ func (c *Config) Public() map[string]any {
 	if sec, _ := m["access_key_secret"].(string); sec != "" {
 		m["access_key_secret"] = "…（已设置）"
 	}
+	// 代理池供应商凭据同样脱敏：面板回传占位符时由 saveConfig 还原旧值。
+	maskProxyPoolSecrets(m)
 	m["api_keys_set"] = len(c.APIKeys) > 0
 	return m
+}
+
+// MaskedSecret 脱敏占位符（面板回传时据此识别「未修改」并还原原值）。
+const MaskedSecret = "…（已设置）"
+
+// maskProxyPoolSecrets 把 proxy_pool 段里的 secret_key / password 替换成占位符。
+func maskProxyPoolSecrets(m map[string]any) {
+	pp, ok := m["proxy_pool"].(map[string]any)
+	if !ok {
+		return
+	}
+	for _, k := range []string{"secret_key", "password"} {
+		if s, _ := pp[k].(string); s != "" {
+			pp[k] = MaskedSecret
+		}
+	}
 }
 
 // Ensure 首次启动时生成一份推荐配置，返回 (路径, 新生成的 api_key)。

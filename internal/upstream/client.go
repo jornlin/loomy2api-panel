@@ -18,10 +18,12 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/misakano7545/loomy2api-panel/internal/account"
@@ -62,6 +64,13 @@ type Client struct {
 	LegacyHeaders bool
 
 	HTTP *http.Client
+
+	// 代理池接线（见 proxy.go）：代理路由、session→账号解析、账号级手填出口。
+	proxyMu            sync.RWMutex
+	proxyRouter        ProxyRouter
+	proxyClients       map[string]*http.Client
+	accountResolver    func(session string) string
+	accountProxyLookup func(uid string) string
 }
 
 // NewClient 构造客户端。
@@ -82,6 +91,13 @@ func NewClientWithIdentity(base, version, proxy string, timeout time.Duration, c
 		TLSHandshakeTimeout:   15 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 		ForceAttemptHTTP2:     true,
+	}
+	// 全局出口代理（config.proxy，旧字段）：以前只存字段没接 transport，现在真正生效。
+	// 账号级 proxy / 代理池优先级更高（见 proxy.go clientFor）；这是「直连」时的兜底出口。
+	if strings.TrimSpace(proxy) != "" {
+		if u, err := url.Parse(strings.TrimSpace(proxy)); err == nil && u.Host != "" {
+			transport.Proxy = http.ProxyURL(u)
+		}
 	}
 	return &Client{
 		BaseURL:        strings.TrimRight(base, "/"),
@@ -177,10 +193,16 @@ func (c *Client) Do(ctx context.Context, method, suffix, session string, payload
 	}
 	req.Header = c.Headers(session, extra)
 
-	resp, err := c.HTTP.Do(req)
+	client, proxyAddr := c.clientFor(session)
+	if client == nil {
+		return nil, ErrNoProxyExit
+	}
+	resp, err := client.Do(req)
 	if err != nil {
+		c.recordExit(proxyAddr, 0, err)
 		return nil, err
 	}
+	// 先不改记账：200+业务错误信封会被下面改判，改判后的最终状态才是真实的。
 	// 上游把业务错误（如登录态失效）塞进 200 的 body 里，状态码仍是 200。
 	// 流式响应不能预读，其余预读整包后按错误信封改判状态码，交给调用方的
 	// 状态码分类逻辑处理，避免错误被当成成功放行。
@@ -188,14 +210,18 @@ func (c *Client) Do(ctx context.Context, method, suffix, session string, payload
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 		_ = resp.Body.Close()
 		if readErr != nil {
+			// 读响应体失败：出口可能在传输中断了，按传输错误记一笔。
+			c.recordExit(proxyAddr, 0, readErr)
 			return nil, readErr
 		}
 		status := resp.StatusCode
 		if errEnvelope(raw) {
 			status = http.StatusBadGateway
 		}
+		c.recordExit(proxyAddr, status, nil)
 		return &Response{Status: status, Header: resp.Header, Body: io.NopCloser(bytes.NewReader(raw))}, nil
 	}
+	c.recordExit(proxyAddr, resp.StatusCode, nil)
 	return &Response{Status: resp.StatusCode, Header: resp.Header, Body: resp.Body}, nil
 }
 
@@ -1091,8 +1117,13 @@ func (c *Client) WorkspaceSummary(ctx context.Context, session string) (*Workspa
 		return nil, err
 	}
 	req.Header = c.Headers(session, nil)
-	resp, err := c.HTTP.Do(req)
+	client, proxyAddr := c.clientFor(session)
+	if client == nil {
+		return nil, ErrNoProxyExit
+	}
+	resp, err := client.Do(req)
 	if err != nil {
+		c.recordExit(proxyAddr, 0, err)
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -1101,6 +1132,7 @@ func (c *Client) WorkspaceSummary(ctx context.Context, session string) (*Workspa
 		return nil, err
 	}
 	if resp.StatusCode != 200 {
+		c.recordExit(proxyAddr, resp.StatusCode, nil)
 		return nil, fmt.Errorf("/auth/points-summary HTTP %d", resp.StatusCode)
 	}
 	var env struct {
@@ -1108,11 +1140,14 @@ func (c *Client) WorkspaceSummary(ctx context.Context, session string) (*Workspa
 		Data    map[string]any `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
+		c.recordExit(proxyAddr, resp.StatusCode, nil)
 		return nil, err
 	}
 	if !env.Success || env.Data == nil {
+		c.recordExit(proxyAddr, resp.StatusCode, nil)
 		return nil, fmt.Errorf("/auth/points-summary 业务失败")
 	}
+	c.recordExit(proxyAddr, resp.StatusCode, nil)
 	wp := &WorkspacePoints{
 		Permanent: int64(num(env.Data["permanent"])),
 		Daily:     int64(num(env.Data["daily"])),
@@ -1145,8 +1180,13 @@ func (c *Client) DailyCheckIn(ctx context.Context, session, businessDate string)
 		return nil, err
 	}
 	req.Header = c.Headers(session, nil)
-	resp, err := c.HTTP.Do(req)
+	client, proxyAddr := c.clientFor(session)
+	if client == nil {
+		return nil, ErrNoProxyExit
+	}
+	resp, err := client.Do(req)
 	if err != nil {
+		c.recordExit(proxyAddr, 0, err)
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -1155,6 +1195,7 @@ func (c *Client) DailyCheckIn(ctx context.Context, session, businessDate string)
 		return nil, err
 	}
 	if resp.StatusCode != 200 {
+		c.recordExit(proxyAddr, resp.StatusCode, nil)
 		return nil, fmt.Errorf("/points/daily-check-in HTTP %d", resp.StatusCode)
 	}
 	var env struct {
@@ -1162,11 +1203,14 @@ func (c *Client) DailyCheckIn(ctx context.Context, session, businessDate string)
 		Data    map[string]any `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
+		c.recordExit(proxyAddr, resp.StatusCode, nil)
 		return nil, err
 	}
 	if !env.Success {
+		c.recordExit(proxyAddr, resp.StatusCode, nil)
 		return nil, fmt.Errorf("/points/daily-check-in 业务失败")
 	}
+	c.recordExit(proxyAddr, resp.StatusCode, nil)
 	ci, _ := env.Data["dailyCheckIn"].(map[string]any)
 	out := &WorkspaceDailyCheckIn{
 		Status:       str(ci["status"]),

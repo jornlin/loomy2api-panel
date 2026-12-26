@@ -21,14 +21,14 @@
 
 ## 本仓库（fork）
 
-这是一个**自用 fork**，在上游基础上做了读图链路与面板的修复，日常在本机 Docker 里跑。
+这是一个**自用 fork**，在上游基础上做了协议对齐、限流退避、模型守卫、面板增强与短效代理池等改动，日常在本机 Docker 里跑（改动清单见下）。
 
 | 项 | 值 |
 |---|---|
-| 上游仓库（`origin`） | `git@github.com:misakano7545/loomy2api-panel.git` |
-| Fork（`fork`） | `git@github.com:jornlin/loomy2api-panel.git` |
+| 上游仓库（`upstream`） | `git@github.com:misakano7545/loomy2api-panel.git` |
+| Fork（`origin`） | `git@github.com:jornlin/loomy2api-panel.git` |
 | 分叉基线 | `609d437`（上游 `main`，2026-11 初） |
-| 默认模型 | `DeepSeek-V4.1-Flash`（上游 `deepseek-v4-flash-0731` 已 404） |
+| 默认模型 | `deepseek-v4.1-flash-1214`（DeepSeek V4.1 Flash） |
 
 ### 上游参数与同步
 
@@ -41,32 +41,28 @@ git remote add upstream git@github.com:misakano7545/loomy2api-panel.git
 # 跟随上游
 git fetch upstream
 git checkout main && git merge upstream/main
-git push fork main
+git push origin main
 ```
 
 > 上游「血统」说明见本文件末尾；上游 README 里关于维护者个人状况的段落与本 fork 无关，已移除。
 
 ## 本仓相对上游的改动
 
-12 个提交，分十块：**读图链路修复**（两处）、**面板分页与排序**、**面板性能**、
-**面板错误描述语义**、**登录态判据**、**每日赠送额度优先**、**用量页时间范围**、
-**邀请码能力**、**单账号模型测活**、**模型一致性守卫**。
+在上游基础上做了以下改动（详见 [docs/FORK.md](docs/FORK.md)）：
 
-| 提交 | 类型 | 一句话 | 关键数字 |
-|---|---|---|---|
-| `4cbe114` | fix(server) | 图片标记改写从「按模型名通配」收紧为显式白名单 | prompt_tokens **109,418 → 361** |
-| `05ed9f0` | fix(bridge) | `/v1/responses` 与 `/v1/messages` 不再把图片降级成文本 | 图不再静默丢失 |
-| `7bbb421` | perf(panel) | 11 个长列表统一分页；修掉 `credit_history` 的 58 秒 | 136 行 → 20 行/页；57.9s → 0.03s |
-| `eaafbbf` | feat(panel) | 账号池 / 请求记录表头排序；「积分到期提醒」并入账号池 | 页面少 **133 行** |
-| `810bfef` | perf(panel) | 积分构成页并发 + 缓存 + 卡片/明细分页 | 15s → 8.5s / 0.047s；DOM 8,620 → 2,046 |
-| `b12f35c` | fix(panel) | 账号池的错误描述改成「当前状态」，下次成功后自动消失 | 不再永久挂一条过期红字 |
-| `81364c0` | fix(pool) | 本地「14 天到期」不再作判据；401 先复核再判死 | 11-21 不再一天掉 136 个号 |
-| `XXXXXXX` | fix(pool) | 每日赠送额度优先：本地记账 + 周期日校验 + 跨日即刷 + 粘性让位 | 今日永久消耗 **0** / 44.8 万分 |
-| `db8aca2` | feat(panel) | 账号池「测活」：指定模型 + 文本/视觉实测 | 单号直连上游；静默回落直接判 fail |
-| 本轮 | fix(server) | 模型一致性守卫：回包 model 被上游偷换就丢弃/换号/记账 | 覆盖对话/Responses/Anthropic/embeddings + 测活；防 `qwen→spark` 静默降级；含 24h 长封禁 / 白烧积分 / 一键清零 |
+| 类型 | 一句话 |
+|---|---|
+| fix(server) | 图片标记改写从「按模型名通配」收紧为显式白名单（prompt_tokens 109,418 → 361） |
+| fix(bridge) | `/v1/responses` 与 `/v1/messages` 不再把图片降级成文本 |
+| perf(panel) | 长列表统一分页、表头排序、积分构成页并发 + 缓存；`credit_history` 58s → 0.03s |
+| fix(pool) | 登录态判据：本地 14 天到期不作判据，401 先复核再判死；每日赠送额度优先 + 尾巴保护 |
+| feat(panel) | 邀请码能力（总览 / 扫描 / 绑定预演 / 兑换码 / 新号首登归因）；账号池单号测活 |
+| feat(server) | 模型一致性守卫：回包 model 被上游偷换就丢弃/换号/记账 |
+| feat(pool) | 上游繁忙 429 改为「账号×模型」级递增退避阶梯 + 全池繁忙动态降速闸（`poolgate.go`） |
+| feat(protocol) | 请求头对齐 Loomy 2.0.2 原生（默认不发 `token`/`loomy-version`）；每日积分接入 2.0 `points-summary` + `daily-check-in` 自动领取 |
+| feat(proxy) | 短效代理池（`proxy_pool`）：按账号固定分组走不同出口 IP；账号级 `Account.Proxy` 与全局 `proxy` 兜底。见 [docs/PROXY-POOL.md](docs/PROXY-POOL.md) |
 
-**改法、实测数据与复现方式见 [docs/FORK.md](docs/FORK.md)。**
-全部改动均有回归测试，`go build` / `go vet` / `go test ./...`（306 用例）通过。
+全部改动均有回归测试，`go build ./...` / `go vet ./...` / `go test ./...` 通过。
 
 ## 项目简介
 
@@ -92,18 +88,19 @@ Loomy2API 是一个自托管的 **反向代理网关**，把讯飞 Loomy（`loom
 | 📅 **每日积分自动领取** | 2.0 每日积分走 `GET {workspace_base}/api/workspace/auth/points-summary` + `POST .../points/daily-check-in`（幂等领 5000）；额度刷新 / 跨日 / 登录 / 面板签到都会自动领取。0.9 的 `points/first-login` 仍调（邀请码、新手任务、日消耗口径），但每日额度以 2.0 为准 |
 | 🎁 **新手任务直领** | 上游 8 个新手任务合计 **10000 积分**，服务端不校验前置行为，网关纯 API 直领、零 token 消耗 |
 | 🚫 **失效模型台账** | 上游对已下架模型回 404（与账号无关）→ 记成模型级台账、从目录隐藏、请求直接 404，**不罚账号**，30 天 TTL 自愈 + 面板可手动解除 |
-| 🔒 **严格模型校验** | 上游对认不出的模型名不报错，而是静默用默认模型执行（`no-such-model-xyz` → 实际跑 `DeepSeek-V4.1-Flash`）。网关在目录层面直接 404，避免客户端拿到「成功」的错答案 |
+| 🔒 **严格模型校验** | 上游对认不出的模型名不报错，而是静默用默认模型执行（`no-such-model-xyz` → 实际跑默认模型）。网关在目录层面直接 404，避免客户端拿到「成功」的错答案 |
 | 🆓 **模型限免识别** | 上游没有结构化倍率字段，倍率与「限时免费」都写在展示名里 → 网关解析出限免标记，面板出「限免」标签与排序 |
 | 🖼️ **图像模型分道** | `type=image` 的模型只能走 `/v1/images/generations`，网关在对话端点直接 400 指路，不让请求白烧上游、连带把账号打进 404 短冷却 |
 | 🔄 **多账号池** | 余额加权 + 成本分层 + 加权随机选号，Top-5 短名单 + 防惊群；每日赠送额度优先花，长期积分垫后 |
-| 🛡️ **熔断与冷却** | 429 软冷却指数退避、429「模型服务当前繁忙」按「账号×模型」级指数退避（不罚整号）、404 短冷却、额度耗尽硬冷却到次日 00:00、连败熔断、单号在途租约 |
+| 🧭 **短效代理池** | 按账号固定分组走不同出口 IP（快代理私密代理，按需弹性：低峰直连、并发超阈值才取 IP），打断「多账号同出口」的风控聚类；账号级 `Account.Proxy` 与全局 `proxy` 兜底，详见 [docs/PROXY-POOL.md](docs/PROXY-POOL.md) |
+| 🛡️ **熔断与冷却** | 429 软冷却指数退避、429「模型服务当前繁忙」按「账号×模型」级**递增退避阶梯**（15s→30s→1m→3m→5m→10m→15m→30m→1h→3h→6h→12h，成功清零，到期半开探测；不罚整号）、404 短冷却、额度耗尽硬冷却到次日 00:00、连败熔断（上游 5xx 为全局故障不罚号，计入降速闸）、单号在途租约 |
 | 🧲 **会话粘性** | 同一会话尽量绑定同一账号，TTL 滚动续期，失败自动解绑 |
 | ⚡ **双协议** | OpenAI `chat_completions` + `responses`，Anthropic `messages`（流式、工具调用、**图片输入**） |
 | 🧠 **思考链透传** | 上游 `reasoning_content` → Anthropic `thinking` 块 / Responses `reasoning` 项，不静默丢弃 |
 | 🕐 **长任务不掐断** | 非流式长请求内部转流式取数再聚合，绕开上游 ~60s 的 504 |
 | 📊 **可观测** | 每请求一行表格日志（TTFB / token 速率）、`/status`、`/healthz`、`/metrics`、请求台账落盘 |
 | 💾 **状态持久化** | 池状态原子落盘（含额度快照）；用量台账 JSONL 追加，重启不清零 |
-| 🖥️ **Web 管理面板** | 内嵌单页（明暗主题），六个视图：账号池（签到/余额/暂停选号/解冻/模型锁池）、用量、积分构成、模型档位、配置、日志；长列表统一分页 |
+| 🖥️ **Web 管理面板** | 内嵌单页（明暗主题），八个视图：账号池（签到/余额/暂停选号/解冻/模型锁池）、用量、积分构成、邀请码、模型档位、代理池、配置、日志；长列表统一分页 |
 | 📦 **零依赖** | 全部标准库，`go build` 即可，无 cgo、无 npm、无外部构建步骤 |
 
 ## 快速开始
@@ -142,7 +139,7 @@ export OPENAI_API_KEY=sk-loomy-xxxxxxxx
 curl $OPENAI_BASE_URL/chat/completions \
   -H "Authorization: Bearer $OPENAI_API_KEY" \
   -H 'Content-Type: application/json' \
-  -d '{"model":"DeepSeek-V4.1-Flash","messages":[{"role":"user","content":"你好"}],"stream":true}'
+  -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"你好"}],"stream":true}'
 ```
 
 ```bash
@@ -154,7 +151,7 @@ curl $ANTHROPIC_BASE_URL/v1/messages \
   -H "x-api-key: $ANTHROPIC_AUTH_TOKEN" \
   -H 'anthropic-version: 2023-06-01' \
   -H 'Content-Type: application/json' \
-  -d '{"model":"DeepSeek-V4.1-Flash","max_tokens":1024,"messages":[{"role":"user","content":"你好"}]}'
+  -d '{"model":"deepseek-v4.1-flash-1214","max_tokens":1024,"messages":[{"role":"user","content":"你好"}]}'
 ```
 
 ```bash
@@ -162,7 +159,7 @@ curl $ANTHROPIC_BASE_URL/v1/messages \
 curl http://127.0.0.1:17890/v1/responses \
   -H "Authorization: Bearer $OPENAI_API_KEY" \
   -H 'Content-Type: application/json' \
-  -d '{"model":"DeepSeek-V4.1-Flash","input":"你好"}'
+  -d '{"model":"deepseek-v4.1-flash-1214","input":"你好"}'
 ```
 
 ### 带图请求
@@ -171,12 +168,12 @@ curl http://127.0.0.1:17890/v1/responses \
 
 ```bash
 # OpenAI 形态
--d '{"model":"DeepSeek-V4.1-Flash","messages":[{"role":"user","content":[
+-d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":[
       {"type":"text","text":"这张图里有什么"},
       {"type":"image_url","image_url":{"url":"data:image/png;base64,…"}}]}]}'
 
 # Anthropic 形态
--d '{"model":"DeepSeek-V4.1-Flash","max_tokens":400,"messages":[{"role":"user","content":[
+-d '{"model":"deepseek-v4.1-flash-1214","max_tokens":400,"messages":[{"role":"user","content":[
       {"type":"text","text":"这张图里有什么"},
       {"type":"image","source":{"type":"base64","media_type":"image/png","data":"…"}}]}]}'
 ```
@@ -206,6 +203,9 @@ curl http://127.0.0.1:17890/v1/responses \
 | GET | `/panel/api/packages` | — | 积分构成（缓存 120s，`?force=1` 刷新） |
 | GET | `/panel/api/credit_history` | — | 积分流水（跨账号按时间，缓存 60s） |
 | POST | `/panel/api/sms/send` · `/panel/api/sms/login` | — | 短信验证码登录 |
+| GET | `/panel/api/proxy/status` | — | 代理池运行快照（活跃 IP / 并发 / 统计；`enabled` 反映是否运行） |
+| POST | `/panel/api/proxy/balance` | — | 立即刷新供应商余额 / 剩余提取量 |
+| GET | `/panel/api/proxy/events?lines=200` | — | 代理 IP 生命周期日志尾部 |
 
 鉴权同时接受 `Authorization: Bearer <key>` 与 `x-api-key: <key>`。
 
@@ -223,7 +223,7 @@ curl http://127.0.0.1:17890/v1/responses \
 | `state_file` | `./data/state.json` | 池状态文件（改动需重启） |
 | `upstream` | `https://loomyad.xunfei.cn/api/v1` | 上游模型网关（改动需重启） |
 | `workspace_base` | `https://loomy.xunfei.cn` | 2.0 积分/签到服务（与官网同源）：读 `auth/points-summary`、`POST points/daily-check-in` 领每日积分；空 = 用默认（改动需重启） |
-| `default_model` | `DeepSeek-V4.1-Flash` | 未指定模型时用（旧值 `deepseek-v4-flash-0731` 上游已 404） |
+| `default_model` | `deepseek-v4.1-flash-1214` | 未指定模型时用（当前上游目录里的 DeepSeek V4.1 Flash；旧值 `deepseek-v4-flash-0731` 已 404） |
 | `image_tag_models` | `[]` | 需要把 data URI 图改写成 `<image_base64>` 标记的模型（**默认空 = 透传标准 image_url**，见上文改动 1） |
 | `strategy` | `weighted` | `weighted` / `round_robin` / `balance` / `lru` |
 | `pick_top_n` | `5` | 加权选号短名单大小 |
@@ -232,27 +232,45 @@ curl http://127.0.0.1:17890/v1/responses \
 | `sticky_ttl_seconds` | `1800` | 会话粘性 TTL（0 = 关闭） |
 | `soft_rate_base_seconds` | `600` | 429 软冷却基数 |
 | `soft_rate_max_seconds` | `7200` | 软冷却封顶 |
-| `model_busy_cooldown_seconds` | `0` | 旧版 429「模型服务当前繁忙」的「账号×模型」级冷却基数。默认 0 = 关闭：该 429 是 provider `iflytek-spark-loomy-2` 全局拥塞，与账号无关，默认不再罚账号（只记请求记录，重试由共享 busyGate 错峰）；显式 >0 才启用旧冷却 |
-| `model_busy_cooldown_max_seconds` | `60` | 上游繁忙模型级冷却上限（秒，仅上一项 >0 时生效） |
-| `breaker_threshold` | `5` | 连败多少次熔断 |
+| `busy_ladder` | `true` | 上游繁忙 429（模型服务当前繁忙）的「账号×模型」级**递增退避阶梯**：首次 15s，连续命中逐级升档 `15s→30s→1m→3m→5m→10m→15m→30m→1h→3h→6h→12h`，成功一次清零；同一退避窗口内重复命中不升档；到期后半开探测（同号同模型只放 1 个并发）。不罚整号、不罚其它模型。目的：换号重试不会在几秒内反复打回同一批被限流的号 |
+| `breaker_threshold` | `5` | 连败多少次熔断（上游 5xx/繁忙 429 是全局故障，不计入账号连败） |
 | `keepalive_min_tokens` | `1500` | 非流式长任务阈值（超此值内部转流式） |
 | `keepalive_early_seconds` | `10` | 非流式请求等上游首帧超此秒数就先发 200 头+空白保活，防调用方 30/60s 超时断开（0 = 关闭） |
 | `max_retries` | `2` | 普通错误（400/422 等）换号重试次数 |
 | `busy_retries` | `12` | 上游繁忙 / 5xx / 429 额外换号次数（叠加在 `max_retries` 上）。429「模型服务当前繁忙」是上游 provider 全局拥塞，多试用于跨过几十秒繁忙窗口；同一模型的并发重试由共享闸门错峰 |
 | `busy_retry_delay_ms` | `250` | 上游类错误换号前的基础退避（毫秒，±50% 抖动、按尝试递增，封顶 4×）；并发重试按同模型共享闸门错峰 |
 | `busy_retry_budget_ms` | `20000` | 上游类错误重试的总时间预算（毫秒，从请求进入起算，超时不再继续重试；0 = 不限制）；避免错峰排队 + 多次重试拖进调用方 60s 超时 |
-| `pool_busy_throttle` | `true` | 全池级上游繁忙动态降速闸：按模型 60s 滑动窗口统计 429 占比，只有偏高时才自动降档并发（健康态不限并发；偏高降到 4，很高降到 1 + 平滑放行），避免繁忙波峰里 247 个号并发补打放大拥塞 |
+| `pool_busy_throttle` | `true` | 全池级上游繁忙动态降速闸：按模型 60s 滑动窗口统计「上游不健康」占比（429 繁忙 + 5xx/传输故障 ÷ 429+5xx+200 成功；模型回落、客户端取消、业务 400 不计入分母），偏高时自动降档并发（健康态不限并发；超过低阈值降到 4，超过高阈值降到 1 + 平滑放行），避免繁忙波峰里 247 个号并发补打放大拥塞 |
 | `pool_busy_throttle_window_seconds` | `60` | 降速闸统计窗口（秒） |
 | `pool_busy_throttle_min_samples` | `12` | 窗口内最少样本数，不足不降速 |
-| `pool_busy_throttle_low_ratio` / `high_ratio` | `0.25` / `0.60` | 429 占比达到低阈值降半速、达到高阈值降最低速 |
+| `pool_busy_throttle_low_ratio` / `high_ratio` | `0.25` / `0.60` | 上游不健康占比达到低阈值降半速、达到高阈值降最低速 |
 | `pool_busy_throttle_max_concurrent` | `8` | 降档基准并发（半速上限 = 该值/2 = 4；0 = 关闭降速闸，健康态不限并发） |
 | `pool_busy_throttle_min_concurrent` | `1` | 单模型最低并发上限 |
 | `legacy_headers` | `false` | 是否发 1.x 遗留头（`token` 双写 + `loomy-version`）。默认 false：对齐 2.0.x 原生（只发 Authorization Bearer）；true 回退旧行为 |
 | `x_loomy_client` | `loomy-desktop/2.0.2` | 对齐当前 Loomy 桌面客户端版本；空 = 不发。不要填本机 `~/.loomy` 的真实 device-id |
-| `proxy` | `""` | 全局出口代理，账号可单独覆盖 |
+| `proxy` | `""` | 全局出口代理（旧字段，保留键兼容）；账号级 `proxy` 可单独覆盖 |
+| `proxy_pool` | 见下 | 短效代理池（按需弹性）：低峰直连、并发超阈值才取快代理私密代理 IP；账号按 `accounts_per_ip` 固定分组同组整批换 IP。详见 [docs/PROXY-POOL.md](docs/PROXY-POOL.md) |
+| `proxy_pool.enabled` | `false` | 代理池开关；关闭时全部请求走原生直连 |
+| `proxy_pool.provider` | `kuaidaili` | 供应商：`kuaidaili`（快代理私密代理）\| `none`；**改动需重启** |
+| `proxy_pool.secret_id` / `secret_key` | `""` | 快代理 API 凭据（控制台 → API 安全）；面板回显脱敏 |
+| `proxy_pool.order_id` | `""` | 快代理旧版 orderid 接口才需要；新版凭据接口留空 |
+| `proxy_pool.username` / `password` | `""` | 代理鉴权用户名/密码；留空自动从快代理获取 |
+| `proxy_pool.direct_max_concurrency` | `10` | 原生直连容量：在飞并发 ≤ 该值时全部直连、不取 IP |
+| `proxy_pool.ip_capacity_concurrency` | `18` | 单个代理 IP 的并发承载能力（用于算需要几个 IP） |
+| `proxy_pool.max_ips` | `8` | 同时在线的最大 IP 数（0 = 不限） |
+| `proxy_pool.ttl_seconds` | `7200` | 单个 IP 预期寿命（未拿到真实到期时间的兜底）；到期淘汰后按需补新 |
+| `proxy_pool.check_interval_seconds` | `60` | 主动验活间隔（0 = 关闭） |
+| `proxy_pool.probe_url` | `""` | 本地验活探测地址（供应商无验活接口时兜底）；空 = 不探测 |
+| `proxy_pool.accounts_per_ip` | `40` | 账号—IP 固定分组（0 = 按账号哈希直接选 IP） |
+| `proxy_pool.fallback_direct` | `true` | 代理全失效（无可用 IP）时是否回退原生直连；`false` = 返回 503 |
+
+代理池的每个字段也可用环境变量覆盖：`LOOMY_PROXY_POOL_ENABLED` / `_PROVIDER` /
+`_SECRET_ID` / `_SECRET_KEY` / `_USERNAME` / `_PASSWORD` / `_MAX_IPS` / `_DIRECT_MAX` /
+`_IP_CAPACITY` / `_TTL_SECONDS` / `_ACCOUNTS_PER_IP` / `_FALLBACK_DIRECT`。
 
 面板里改配置会区分**热生效**与**需重启**：`listen` / `auth_dir` / `state_file` /
-`upstream` / `account_base` / `workspace_base` / `log_dir` 改动后需重启，其余立即生效。
+`upstream` / `account_base` / `workspace_base` / `proxy_pool.provider`
+改动后需重启，其余立即生效。
 
 ## 架构
 
@@ -260,7 +278,8 @@ curl http://127.0.0.1:17890/v1/responses \
 cmd/server/           入口：配置 → 账号池 → 上游客户端 → 网关 + 面板 → HTTP
 internal/
   account/            账号服务客户端：HMAC-SHA1 签名、RSA 加密、登录
-  upstream/           模型网关客户端（含必需头与 camelCase 坑）
+  upstream/           模型网关客户端（含必需头与 camelCase 坑；proxy.go 按账号选出口）
+  proxy/              短效代理 IP 池：按需弹性扩容 / 账号—IP 分组 / 快代理适配
   pool/               账号池：选号 / 冷却 / 熔断 / 粘性 / 在途 / 持久化
   bridge/             Anthropic ↔ OpenAI、Responses ↔ OpenAI 翻译（图片保真见 chatcontent.go）
   server/             HTTP 网关：入站解析、换号重试、SSE 转发/聚合
@@ -289,7 +308,7 @@ weight = 余额占比 ×10  +  闲置补偿 ×1  +  成功率 ×3
 ```bash
 go build ./...        # 构建
 go vet ./...          # 静态检查
-go test ./...         # 237 个单测
+go test ./...         # 单测（含代理池 / 429 降速闸 / 模型一致性等回归）
 gofmt -l .            # 格式检查（应无输出）
 ```
 

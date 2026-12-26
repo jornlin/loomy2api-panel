@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -79,17 +82,71 @@ type Client struct {
 	AKSecret string
 	Proxy    string
 	HTTP     *http.Client
+
+	// 账号级出口（登录链路按手机号固定出口）：proxyLookup 手机号→出口，proxyClients 缓存。
+	proxyMu      sync.RWMutex
+	proxyLookup  func(loginID string) string
+	proxyClients map[string]*http.Client
+}
+
+// proxyClient 账号级出口的独立 client（按出口 URL 缓存，连接池隔离）。
+func (c *Client) proxyClient(proxy string) *http.Client {
+	u, err := url.Parse(strings.TrimSpace(proxy))
+	if err != nil || u.Host == "" {
+		return nil
+	}
+	c.proxyMu.Lock()
+	defer c.proxyMu.Unlock()
+	if c.proxyClients == nil {
+		c.proxyClients = map[string]*http.Client{}
+	}
+	if cl, ok := c.proxyClients[proxy]; ok {
+		return cl
+	}
+	tr := &http.Transport{
+		Proxy: http.ProxyURL(u),
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+	c.proxyClients[proxy] = &http.Client{Timeout: 30 * time.Second, Transport: tr}
+	return c.proxyClients[proxy]
 }
 
 // NewClient 构造账号服务客户端。
 func NewClient(base, appID, akID, akSecret, proxy string) *Client {
+	tr := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+	// 全局出口代理（config.proxy）：以前只存字段没接 transport，现在真正生效。
+	if strings.TrimSpace(proxy) != "" {
+		if u, err := url.Parse(strings.TrimSpace(proxy)); err == nil && u.Host != "" {
+			tr.Proxy = http.ProxyURL(u)
+		}
+	}
 	return &Client{
 		BaseURL:  strings.TrimRight(base, "/"),
 		AppID:    appID,
 		AKID:     akID,
 		AKSecret: akSecret,
 		Proxy:    proxy,
-		HTTP:     &http.Client{Timeout: 30 * time.Second},
+		HTTP:     &http.Client{Timeout: 30 * time.Second, Transport: tr},
 	}
 }
 
@@ -113,6 +170,31 @@ func (c *Client) envelope(ident Identity, param map[string]any) map[string]any {
 
 // Call 发送一次签名请求，返回解析后的 JSON。
 func (c *Client) Call(path string, body map[string]any) (map[string]any, error) {
+	return c.CallWithProxy(path, body, "")
+}
+
+// SetProxyLookup 注入「账号手机号 → 账号级出口」查询（Account.Proxy）。
+// 登录链路（账号服务域，与模型网关不同域）按账号固定出口；空 = 用全局 proxy / 直连。
+func (c *Client) SetProxyLookup(fn func(loginID string) string) {
+	c.proxyMu.Lock()
+	c.proxyLookup = fn
+	c.proxyMu.Unlock()
+}
+
+// proxyFor 按手机号查账号级出口（空 = 无）。
+func (c *Client) proxyFor(loginID string) string {
+	c.proxyMu.RLock()
+	fn := c.proxyLookup
+	c.proxyMu.RUnlock()
+	if fn == nil || loginID == "" {
+		return ""
+	}
+	return strings.TrimSpace(fn(loginID))
+}
+
+// CallWithProxy 同 Call，但可指定出口（空 = 用 c.HTTP 的全局 proxy/直连）。
+// 账号级出口按 raw 字符串缓存独立 client（连接池隔离），与 upstream 同款做法。
+func (c *Client) CallWithProxy(path string, body map[string]any, proxy string) (map[string]any, error) {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
@@ -127,7 +209,13 @@ func (c *Client) Call(path string, body map[string]any) (map[string]any, error) 
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := c.HTTP.Do(req)
+	client := c.HTTP
+	if proxy != "" {
+		if cl := c.proxyClient(proxy); cl != nil {
+			client = cl
+		}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, &Error{Path: path, Code: "NETWORK", Message: err.Error(), Retryable: true}
 	}
@@ -166,7 +254,12 @@ func (c *Client) Call(path string, body map[string]any) (map[string]any, error) 
 
 // PublicKey 取 RSA 公钥与 rcode（无副作用，适合做连通性探测）。
 func (c *Client) PublicKey(ident Identity) (pubkey, rcode string, err error) {
-	out, err := c.Call("/login/account/getPuKey", c.envelope(ident.orDefault(), nil))
+	return c.publicKeyWithProxy(ident, "")
+}
+
+// publicKeyWithProxy 同 PublicKey，但按账号出口发（登录链路账号级 proxy）。
+func (c *Client) publicKeyWithProxy(ident Identity, proxy string) (pubkey, rcode string, err error) {
+	out, err := c.CallWithProxy("/login/account/getPuKey", c.envelope(ident.orDefault(), nil), proxy)
 	if err != nil {
 		return "", "", err
 	}
@@ -187,9 +280,11 @@ type LoginResult struct {
 }
 
 // LoginByPassword 手机号 + 密码登录（全自动，无需验证码）。
+// 账号级出口（Account.Proxy）优先：按 loginID 查，整条登录链（公钥 + 登录）同一出口。
 func (c *Client) LoginByPassword(loginID, password string, ident Identity) (*LoginResult, error) {
 	ident = ident.orDefault()
-	pubkey, rcode, err := c.PublicKey(ident)
+	proxy := c.proxyFor(loginID)
+	pubkey, rcode, err := c.publicKeyWithProxy(ident, proxy)
 	if err != nil {
 		return nil, err
 	}
@@ -197,32 +292,32 @@ func (c *Client) LoginByPassword(loginID, password string, ident Identity) (*Log
 	if err != nil {
 		return nil, err
 	}
-	out, err := c.Call("/login/account/byPwd", c.envelope(ident, map[string]any{
+	out, err := c.CallWithProxy("/login/account/byPwd", c.envelope(ident, map[string]any{
 		"loginid":  loginID,
 		"password": enc,
 		"rcode":    rcode,
 		"type":     1,
 		"expire":   SessionExpireSeconds,
-	}))
+	}), proxy)
 	if err != nil {
 		return nil, err
 	}
 	return extractSession(out)
 }
 
-// SendSmsCode 发送短信验证码。
+// SendSmsCode 发送短信验证码。账号级出口（Account.Proxy）按手机号优先。
 func (c *Client) SendSmsCode(phone string, ident Identity) (map[string]any, error) {
-	return c.Call("/login/phone/sendMsgCode", c.envelope(ident.orDefault(), map[string]any{
+	return c.CallWithProxy("/login/phone/sendMsgCode", c.envelope(ident.orDefault(), map[string]any{
 		"ccode": "86", "phone": phone, "expire": 300,
-	}))
+	}), c.proxyFor(phone))
 }
 
-// LoginBySms 短信验证码登录。
+// LoginBySms 短信验证码登录。账号级出口（Account.Proxy）按手机号优先。
 func (c *Client) LoginBySms(phone, code, msgID string, ident Identity) (*LoginResult, error) {
-	out, err := c.Call("/login/phone/checkCode", c.envelope(ident.orDefault(), map[string]any{
+	out, err := c.CallWithProxy("/login/phone/checkCode", c.envelope(ident.orDefault(), map[string]any{
 		"ccode": "86", "phone": phone, "mcode": code, "msgid": msgID,
 		"expire": SessionExpireSeconds,
-	}))
+	}), c.proxyFor(phone))
 	if err != nil {
 		return nil, err
 	}

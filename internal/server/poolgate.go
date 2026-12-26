@@ -50,9 +50,25 @@ type poolGateModel struct {
 	lastLevel int
 }
 
+// gateKind 降速闸样本类别。
+type gateKind int
+
+const (
+	// gateBusy 429「上游繁忙」——占分子。
+	gateBusy gateKind = iota
+	// gateOK 200 交付成功——占分母。
+	gateOK
+	// gateFault 上游 5xx / 传输故障——同属上游不可用，占分子（与 429 一样说明
+	// 上游此刻不健康，应该降速）。
+	gateFault
+	// gateSkip 不计入窗口：模型回落、客户端取消、业务 400、账号自己的问题。
+	// 这些既不说明上游拥塞也不说明上游健康，塞进分母会把 429 占比冲淡。
+	gateSkip
+)
+
 type poolGateResult struct {
 	at   time.Time
-	busy bool
+	kind gateKind
 }
 
 func newPoolGate() *poolGate {
@@ -98,7 +114,17 @@ func (g *poolGate) configure(maxConcurrent int, window time.Duration, minSamples
 }
 
 // record 记录一次上游尝试的结果（busy=true 表示 429「模型服务当前繁忙」）。
+// 兼容旧调用：busy=true → gateBusy，false → gateOK。
 func (g *poolGate) record(model string, busy bool) {
+	if busy {
+		g.recordOutcome(model, gateBusy)
+		return
+	}
+	g.recordOutcome(model, gateOK)
+}
+
+// recordOutcome 记录一次上游尝试的类别（见 gateKind）。
+func (g *poolGate) recordOutcome(model string, kind gateKind) {
 	if g == nil || model == "" {
 		return
 	}
@@ -110,7 +136,7 @@ func (g *poolGate) record(model string, busy bool) {
 		g.models[model] = m
 	}
 	now := time.Now()
-	m.results = append(m.results, poolGateResult{at: now, busy: busy})
+	m.results = append(m.results, poolGateResult{at: now, kind: kind})
 	cutoff := now.Add(-g.window)
 	i := 0
 	for i < len(m.results) && m.results[i].at.Before(cutoff) {
@@ -137,7 +163,7 @@ func (g *poolGate) maxSamples() int {
 	return n
 }
 
-// busyRatio 当前窗口内 429 占比与样本数。
+// busyRatio 当前窗口内「上游不健康占比」（429 繁忙 + 5xx/传输故障 ÷ 有效样本）与样本数。
 func (g *poolGate) busyRatio(model string) (ratio float64, samples int) {
 	if g == nil {
 		return 0, 0
@@ -225,7 +251,11 @@ func (g *poolGate) release(model string) {
 	}
 }
 
-// countLocked 调用方已持锁：统计当前窗口内的 429 数与样本数（先裁剪过期样本）。
+// countLocked 调用方已持锁：统计当前窗口内的「上游不健康」数与有效样本数。
+//
+// 分子 = 429 繁忙 + 上游 5xx/传输故障；分母只算 busy/ok/fault，skip（模型回落、
+// 客户端取消、业务 400 等）不计入——它们既不说明上游拥塞也不说明上游健康，
+// 以前它们进分母会把 429 占比冲淡、让降速闸晚一步上闸。
 func (g *poolGate) countLocked(m *poolGateModel) (busy, n int) {
 	cutoff := time.Now().Add(-g.window)
 	i := 0
@@ -236,11 +266,15 @@ func (g *poolGate) countLocked(m *poolGateModel) (busy, n int) {
 		m.results = m.results[i:]
 	}
 	for _, r := range m.results {
-		if r.busy {
+		switch r.kind {
+		case gateBusy, gateFault:
 			busy++
+			n++
+		case gateOK:
+			n++
 		}
 	}
-	return busy, len(m.results)
+	return busy, n
 }
 
 // levelLocked 调用方已持锁。

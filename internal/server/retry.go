@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/misakano7545/loomy2api-panel/internal/pool"
@@ -94,11 +95,29 @@ func (h *Handler) transportRetryExhausted(t *attemptTrace, attempt int) bool {
 	return false
 }
 
+// errPoolBusy 全池账号都处于「上游繁忙」退避、并在请求预算内等不到恢复：
+// 请求层据此回 429「模型服务当前繁忙」而不是 503「没有可用账号」。
+var errPoolBusy = errors.New("模型服务当前繁忙，请稍候")
+
+// acquireFailStatus 选号失败时的对外状态码：全池处于上游繁忙退避（预算内没等到
+// 恢复）→ 429「模型服务当前繁忙」（writeUpstreamError/writeAnthropicErr 会补
+// Retry-After）；其它（池真没可用号）→ 503。
+func acquireFailStatus(err error) int {
+	if errors.Is(err, errPoolBusy) {
+		return http.StatusTooManyRequests
+	}
+	return http.StatusServiceUnavailable
+}
+
 // acquireWithGrace 选号失败时短暂等待再试；并在进入上游前经过全池繁忙降速闸。
 //
 // 高并发时单号在途上限（max_inflight_per_account）很容易瞬时占满，选号直接
 // 返回「没有可用账号」——但几百毫秒后就又有空闲号了。这里只多等约 300ms，
 // 让瞬时占满不至于被当成「池子空了」直接 503；真无号时也仅慢 300ms 才失败。
+//
+// 全池繁忙退避（BusyLadder）：若没有候选是因为「所有号都在 busy 退避里」，
+// 不再立刻 503，而是等到最早一个号恢复再选（受请求预算 / ctx 限制）：
+// 这正是「上游繁忙波峰中不要在几秒内用 15 次尝试反复打同一批限流号」的落点。
 //
 // 降速闸（poolgate.go）：当该模型滑动窗口内 429 占比偏高时，限制同时在途的
 // 上游尝试数并平滑放行，避免繁忙波峰里 247 个号并发补打放大拥塞。
@@ -124,8 +143,85 @@ func (h *Handler) acquireWithGrace(ctx context.Context, tried []string, model, s
 			return a, nil
 		}
 	}
+	// 全池 busy 退避：等到最早恢复的号再试（有上限，且尊重 ctx / 请求总预算）。
+	// 等待期间先归还降速槽位：否则一个在等恢复的请求会独占（满档时唯一一个）槽位，
+	// 把其它本来还能打的请求都堵住。循环等待直到拿到号、预算耗尽或 ctx 取消。
+	//
+	// 恢复等待看的是「全部账号」而不是排除 tried 之后的名额：本请求把能试的号都
+	// 试过一遍后，池里只剩退避中的号——它们退避到期后正是该再试的号（阶梯就是
+	// 这么设计的：到期 → 半开探测 → 仍忙则升档）。用 tried 去算恢复等待会得到 0，
+	// 于是 1 秒就 429 失败，白等不到恢复。
+	busyWait := false // 是否因为「全池在 busy 退避」而非其它原因没有候选
+	for {
+		wait := h.Pool.NextBusyRecovery(model, nil)
+		if wait <= 0 {
+			// 没有仍在退避的号了：若有刚到期（上面的 grace 等待期间已过）的
+			// busy 号，允许从全部号里再选一次（走完一轮退避的号正是该重试的号）；
+			// 否则说明无候选是别的原因（比如全部 400），保持原样失败。
+			if h.Pool.AnyBusyRecovered(model, nil) {
+				if a2, e2 := h.Pool.Acquire(nil, model, skey); e2 == nil {
+					return a2, nil
+				}
+			}
+			break
+		}
+		busyWait = true
+		wait = minF64(wait, 5) // 单次最多等 5s，避免长时间占着等待
+		if h.busyRetryBudget() > 0 {
+			if left, known := h.busyRetryBudgetLeft(ctx); known {
+				if left <= 0 {
+					h.releaseBusySlot(model)
+					return nil, errPoolBusy
+				}
+				if left < wait {
+					wait = left
+				}
+			}
+		}
+		h.releaseBusySlot(model)
+		if wait <= 0.05 {
+			return nil, errPoolBusy
+		}
+		t := time.NewTimer(time.Duration(wait * float64(time.Second)))
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, err
+		case <-t.C:
+		}
+		if err := h.acquireBusySlot(ctx, model); err != nil {
+			return nil, err
+		}
+		if a, err = h.Pool.Acquire(nil, model, skey); err == nil {
+			return a, nil
+		}
+	}
 	h.releaseBusySlot(model)
+	if busyWait {
+		return nil, errPoolBusy
+	}
 	return nil, err
+}
+
+// busyRetryBudgetLeft 本次请求在上游类重试预算里还剩多少秒。
+// known=false 表示 ctx 里没有请求轨迹（无法计算已用时），调用方按「不限制」处理。
+func (h *Handler) busyRetryBudgetLeft(ctx context.Context) (float64, bool) {
+	budget := h.busyRetryBudget()
+	if budget <= 0 {
+		return 0, false
+	}
+	t, ok := ctx.Value(attemptTraceKey{}).(*attemptTrace)
+	if !ok || t == nil || t.started.IsZero() {
+		return 0, false
+	}
+	return budget.Seconds() - time.Since(t.started).Seconds(), true
+}
+
+func minF64(a, b float64) float64 {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 // acquireBusySlot 在全池繁忙降速闸上为一次上游尝试拿槽位；满槽时等待（尊重 ctx）。
@@ -158,11 +254,34 @@ func (h *Handler) releaseBusySlot(model string) {
 	}
 }
 
-// noteAttemptOutcome 把一次上游尝试的结果计入全池降速闸（busy=true 只计 429 繁忙）。
-func (h *Handler) noteAttemptOutcome(model string, busy bool) {
+// noteAttemptOutcome 把一次上游尝试的结果计入全池降速闸。
+// kind 见 gateKind：只有真实 429 繁忙 / 上游 5xx / 200 成功会进窗口，
+// 模型回落、客户端取消、业务 400 等记 gateSkip（不进分母，避免冲淡 429 占比）。
+func (h *Handler) noteAttemptOutcome(model string, kind gateKind) {
 	if h.poolGate != nil {
-		h.poolGate.record(model, busy)
+		h.poolGate.recordOutcome(model, kind)
 	}
+}
+
+// noteAttemptFault 按上游错误分类把一次失败尝试计入降速闸：
+// 429 繁忙 → gateBusy；5xx / 传输 → gateFault；其余（账号问题、业务 400）→ gateSkip。
+func noteAttemptFaultKind(f pool.Fault) gateKind {
+	switch f {
+	case pool.FaultUpstreamBusy:
+		return gateBusy
+	case pool.FaultServer:
+		return gateFault
+	}
+	return gateSkip
+}
+
+// transportOutcome 传输层错误（连接异常/断流/读取失败）计入降速闸的类别：
+// 客户端主动取消（ctx 取消）不算上游故障；其余按上游故障计。
+func transportOutcome(err error) gateKind {
+	if err != nil && errors.Is(err, context.Canceled) {
+		return gateSkip
+	}
+	return gateFault
 }
 
 // busyBackoff 上游类错误换号前的短退避，带 ±50% 抖动；并通过 busyGate 给同一模型
@@ -176,7 +295,7 @@ func (h *Handler) busyBackoff(ctx context.Context, model string, attempt int) {
 	if base <= 0 {
 		return
 	}
-	// 轻微递增（第 2 次起 1.5x、2x…），最多放大 4 倍。
+	// 递增（第 2 次起 1+0.5·attempt 倍，最多 4 倍）+ ±50% 抖动。
 	mult := 1.0
 	if attempt > 0 {
 		mult = 1 + float64(attempt)*0.5
@@ -185,7 +304,6 @@ func (h *Handler) busyBackoff(ctx context.Context, model string, attempt int) {
 		}
 	}
 	d := time.Duration(float64(base) * mult)
-	// ±50% 抖动
 	if d > 0 {
 		d = time.Duration(float64(d) * (0.5 + rand.Float64()))
 	}
@@ -220,6 +338,24 @@ type attemptTrace struct {
 	// 用它计算当前请求已经花了多久。
 	started time.Time
 	// lastAt 该次尝试开始时间（account 已占好），finishAttempt 用它算耗时。
+	// tokens 本次请求累计的 usage token（prompt+completion），代理池 EndRequest 用；
+	// atomic 是因为成功路径可能并发写（嵌套路径/探活）。
+	tokens atomic.Int64
+}
+
+// addTokens 累加本次请求的 usage token（代理池吞吐统计用）。
+func (t *attemptTrace) addTokens(n int64) {
+	if t != nil && n > 0 {
+		t.tokens.Add(n)
+	}
+}
+
+// totalTokens 本次请求累计 usage token。
+func (t *attemptTrace) totalTokens() int64 {
+	if t == nil {
+		return 0
+	}
+	return t.tokens.Load()
 }
 
 func traceFrom(r *http.Request) *attemptTrace {

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,17 +24,27 @@ type fakeUpstream struct {
 	handlers []http.HandlerFunc
 	seen     []*http.Request
 	bodies   []string
+	mu       sync.Mutex // 保护 seen/bodies：请求处理 goroutine 与会等中的测试并发访问
+}
+
+// seenLen 并发安全地读已收到的请求数（测试里并发等待时用）。
+func (fs *fakeUpstream) seenLen() int {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	return len(fs.seen)
 }
 
 func newFakeUpstream(t *testing.T, handlers ...http.HandlerFunc) *fakeUpstream {
 	fs := &fakeUpstream{handlers: handlers}
 	fs.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		fs.mu.Lock()
 		fs.seen = append(fs.seen, r)
 		fs.bodies = append(fs.bodies, string(body))
+		idx := len(fs.seen) - 1
+		fs.mu.Unlock()
 		// 回填 body：处理函数可能还要自己读一次（否则拿到空串）。
 		r.Body = io.NopCloser(bytes.NewReader(body))
-		idx := len(fs.seen) - 1
 		if idx < len(fs.handlers) {
 			fs.handlers[idx](w, r)
 			return
@@ -299,7 +310,7 @@ func TestStreamPassthrough(t *testing.T) {
 // TestStreamMissingDoneGetsSyntheticDone 上游漏发 [DONE] 时要兜底补一个。
 func TestStreamMissingDoneGetsSyntheticDone(t *testing.T) {
 	// 回包 model 必须与请求一致：strict_model_match 默认开启，不一致会按回落丢弃。
-	chunk := `{"id":"c1","model":"imodel/deepseek-v4-flash-0731","choices":[{"index":0,"delta":{"content":"x"},"finish_reason":"stop"}]}`
+	chunk := `{"id":"c1","model":"` + config.Defaults().DefaultModel + `","choices":[{"index":0,"delta":{"content":"x"},"finish_reason":"stop"}]}`
 	fs := newFakeUpstream(t, sseHandler(chunk))
 	h, _, _ := newTestHandler(t, fs.srv.URL, nil)
 

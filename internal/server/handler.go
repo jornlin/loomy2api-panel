@@ -44,6 +44,30 @@ type Handler struct {
 	busyGate *busyGate
 	// poolGate 全池级繁忙动态降速闸（按模型），见 poolgate.go。
 	poolGate *poolGate
+	// ProxyPool 可选，短效代理池：按需记录在飞并发（用于判断是否扩容 IP）。
+	// 实际出站路由由 upstream 的 ProxyRouter 完成，这里只喂负载采样。
+	ProxyPool ProxyLoadReporter
+}
+
+// ProxyLoadReporter 代理池负载采样接口（*proxy.Pool 实现；nil = 未启用）。
+type ProxyLoadReporter interface {
+	BeginRequest()
+	EndRequest(tokens int64)
+}
+
+// SetProxyPool 注入代理池负载采样（main 在构造完 handler 后调用；nil 表示未启用）。
+func (h *Handler) SetProxyPool(r ProxyLoadReporter) { h.ProxyPool = r }
+
+// isGatewayPath 该入站路径会打上游（用于代理池并发采样；只读端点不算，
+// 否则面板轮询/测活会虚增并发、误触发扩容）。
+func isGatewayPath(p string) bool {
+	switch p {
+	case "/v1/chat/completions", "/chat/completions",
+		"/v1/responses", "/v1/messages", "/messages",
+		"/v1/embeddings", "/v1/images/generations", "/v1/search":
+		return true
+	}
+	return false
 }
 
 // New 构造 handler。
@@ -125,7 +149,13 @@ func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 256<<20)
 		// 给请求挂换号重试轨迹（请求记录里展示 attempts / trail）。
-		r, _ = withAttemptTrace(r)
+		r, trace := withAttemptTrace(r)
+		// 代理池按需扩容采样：请求开始/结束（并发判据；token 只作面板统计，不参与扩容判定）。
+		// EndRequest 读本次请求累计的 usage token（fillAttemptTraceT 里累进 trace.tokens）。
+		if h.ProxyPool != nil && isGatewayPath(r.URL.Path) {
+			h.ProxyPool.BeginRequest()
+			defer func() { h.ProxyPool.EndRequest(trace.totalTokens()) }()
+		}
 		next(w, r)
 	}
 }
@@ -440,7 +470,7 @@ func (h *Handler) chatOnce(w http.ResponseWriter, r *http.Request, req map[strin
 		acc, err := h.acquireWithGrace(r.Context(), tried, model, skey)
 		if err != nil {
 			if len(tried) == 0 {
-				h.fail(w, r, "chat", model, nil, http.StatusServiceUnavailable, err.Error(), started)
+				h.fail(w, r, "chat", model, nil, acquireFailStatus(err), err.Error(), started)
 				return
 			}
 			break
@@ -453,9 +483,16 @@ func (h *Handler) chatOnce(w http.ResponseWriter, r *http.Request, req map[strin
 		resp, err := h.Upstream.Do(r.Context(), http.MethodPost, "chat/completions", acc.Session, req, extra)
 		if err != nil {
 			h.Pool.ReleaseModel(acc, model)
+			if upstream.IsNoProxyExit(err) {
+				// 代理池无可用 IP 且不允许回退：全局运维状态，不罚账号、不换号重试。
+				h.releaseBusySlot(model)
+				trace.finishAttempt(http.StatusServiceUnavailable, "no_proxy_exit", err.Error())
+				lastStatus, lastBody = http.StatusServiceUnavailable, err.Error()
+				break
+			}
 			h.Pool.ReportFailure(acc, 0, err.Error(), skey, model)
 			h.releaseBusySlot(model)
-			h.noteAttemptOutcome(model, false)
+			h.noteAttemptOutcome(model, transportOutcome(err))
 			trace.finishAttempt(0, errKindOf(err), err.Error())
 			lastStatus, lastBody = http.StatusBadGateway, err.Error()
 			h.logCall(acc, model, 0, time.Since(started), "sync 连接异常，换号重试: "+err.Error())
@@ -482,7 +519,7 @@ func (h *Handler) chatOnce(w http.ResponseWriter, r *http.Request, req map[strin
 				// 用没试过的账号重试；全部账号都失败时返回明确错误，
 				// 而不是把错模型的答案当成功发给客户端。
 				h.releaseBusySlot(model)
-				h.noteAttemptOutcome(model, false)
+				h.noteAttemptOutcome(model, gateSkip)
 				lastStatus, lastBody = http.StatusBadGateway, modelMismatchJSON(model, served)
 				trace.finishAttempt(http.StatusBadGateway, "model_mismatch", "上游把模型 "+model+" 换成了 "+served)
 				h.logCall(acc, model, http.StatusBadGateway, time.Since(started), "模型回落，丢弃并换号")
@@ -494,7 +531,7 @@ func (h *Handler) chatOnce(w http.ResponseWriter, r *http.Request, req map[strin
 			}
 			trace.finishAttempt(http.StatusOK, "", "")
 			h.releaseBusySlot(model)
-			h.noteAttemptOutcome(model, false)
+			h.noteAttemptOutcome(model, gateOK)
 			h.Pool.ReportSuccess(acc, skey, model, pts)
 			rec := usage.Record{
 				Account: acc.Name, Model: model, Kind: "chat", Status: 200,
@@ -527,9 +564,9 @@ func (h *Handler) chatOnce(w http.ResponseWriter, r *http.Request, req map[strin
 		lastStatus, lastBody = resp.Status, body
 		fault := pool.Classify(resp.Status, body)
 		trace.finishAttempt(resp.Status, faultKind(fault), body)
-		h.Pool.ReportFailure(acc, resp.Status, body, skey, model)
+		h.Pool.ReportFailureRetryAfter(acc, resp.Status, body, skey, model, retryAfterOf(resp.Header))
 		h.releaseBusySlot(model)
-		h.noteAttemptOutcome(model, pool.Classify(resp.Status, body) == pool.FaultUpstreamBusy)
+		h.noteAttemptOutcome(model, noteAttemptFaultKind(pool.Classify(resp.Status, body)))
 		// 中间每次换号的失败细节写进请求记录的 trail；运行日志只在最终失败/成功时
 		// 落一行（见 noteFail），避免并发重试时日志被大量「429 换号重试」刷屏。
 		if !shouldRetryFault(fault) || h.retryBudgetExhausted(trace, attempt, fault) {
@@ -700,7 +737,7 @@ func (h *Handler) collectStreamReady(ctx context.Context, req map[string]any, mo
 		acc, err := h.acquireWithGrace(ctx, tried, model, skey)
 		if err != nil {
 			if len(tried) == 0 {
-				return nil, http.StatusServiceUnavailable, err
+				return nil, acquireFailStatus(err), err
 			}
 			break
 		}
@@ -711,9 +748,16 @@ func (h *Handler) collectStreamReady(ctx context.Context, req map[string]any, mo
 		resp, err := h.Upstream.Do(ctx, http.MethodPost, "chat/completions", acc.Session, upReq, extra)
 		if err != nil {
 			h.Pool.ReleaseModel(acc, model)
+			if upstream.IsNoProxyExit(err) {
+				h.releaseBusySlot(model)
+				trace.finishAttempt(http.StatusServiceUnavailable, "no_proxy_exit", err.Error())
+				lastErr = err
+				status = http.StatusServiceUnavailable
+				break
+			}
 			h.Pool.ReportFailure(acc, 0, err.Error(), skey, model)
 			h.releaseBusySlot(model)
-			h.noteAttemptOutcome(model, false)
+			h.noteAttemptOutcome(model, transportOutcome(err))
 			trace.finishAttempt(0, errKindOf(err), err.Error())
 			lastErr = err
 			if h.transportRetryExhausted(trace, attempt) || ctx.Err() != nil {
@@ -730,7 +774,7 @@ func (h *Handler) collectStreamReady(ctx context.Context, req map[string]any, mo
 			trace.finishAttempt(resp.Status, faultKind(fault), body)
 			h.Pool.ReportFailure(acc, resp.Status, body, skey, model)
 			h.releaseBusySlot(model)
-			h.noteAttemptOutcome(model, pool.Classify(resp.Status, body) == pool.FaultUpstreamBusy)
+			h.noteAttemptOutcome(model, noteAttemptFaultKind(pool.Classify(resp.Status, body)))
 			lastErr = fmt.Errorf("上游 HTTP %d: %s", resp.Status, truncate(body, 200))
 			if !shouldRetryFault(fault) || h.retryBudgetExhausted(trace, attempt, fault) {
 				break
@@ -751,7 +795,7 @@ func (h *Handler) collectStreamReady(ctx context.Context, req map[string]any, mo
 			_ = resp.Body.Close()
 			h.Pool.ReleaseModel(acc, model)
 			h.releaseBusySlot(model)
-			h.noteAttemptOutcome(model, false)
+			h.noteAttemptOutcome(model, transportOutcome(pk.err))
 			status = http.StatusBadGateway
 			trace.finishAttempt(http.StatusBadGateway, errKindOf(pk.err), pk.err.Error())
 			lastErr = pk.err
@@ -767,7 +811,7 @@ func (h *Handler) collectStreamReady(ctx context.Context, req map[string]any, mo
 			_ = resp.Body.Close()
 			h.Pool.ReleaseModel(acc, model)
 			h.releaseBusySlot(model)
-			h.noteAttemptOutcome(model, false)
+			h.noteAttemptOutcome(model, gateSkip)
 			status = http.StatusBadGateway
 			trace.finishAttempt(http.StatusBadGateway, "model_mismatch", "上游把模型 "+model+" 换成了 "+served)
 			lastErr = &modelMismatchError{requested: model, served: served}
@@ -780,7 +824,7 @@ func (h *Handler) collectStreamReady(ctx context.Context, req map[string]any, mo
 		// 上游已 200 接收：降速槽位只约束「并发发起尝试」，不把整个流式生成期间
 		// 都算进去（否则长流会独占槽位、把其它请求堵在队里）。
 		h.releaseBusySlot(model)
-		h.noteAttemptOutcome(model, false)
+		h.noteAttemptOutcome(model, gateOK)
 
 		if onReady != nil {
 			onReady(served)
@@ -845,7 +889,7 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 		acc, err := h.acquireWithGrace(r.Context(), tried, model, skey)
 		if err != nil {
 			if len(tried) == 0 {
-				h.fail(w, r, "chat", model, nil, http.StatusServiceUnavailable, err.Error(), started)
+				h.fail(w, r, "chat", model, nil, acquireFailStatus(err), err.Error(), started)
 				return
 			}
 			break
@@ -856,9 +900,16 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 		resp, err := h.Upstream.Do(r.Context(), http.MethodPost, "chat/completions", acc.Session, req, extra)
 		if err != nil {
 			h.Pool.ReleaseModel(acc, model)
+			if upstream.IsNoProxyExit(err) {
+				// 代理池无可用 IP 且不允许回退：全局运维状态，不罚账号、不换号重试。
+				h.releaseBusySlot(model)
+				trace.finishAttempt(http.StatusServiceUnavailable, "no_proxy_exit", err.Error())
+				lastStatus, lastBody = http.StatusServiceUnavailable, err.Error()
+				break
+			}
 			h.Pool.ReportFailure(acc, 0, err.Error(), skey, model)
 			h.releaseBusySlot(model)
-			h.noteAttemptOutcome(model, false)
+			h.noteAttemptOutcome(model, transportOutcome(err))
 			trace.finishAttempt(0, errKindOf(err), err.Error())
 			lastStatus, lastBody = http.StatusBadGateway, err.Error()
 			if h.transportRetryExhausted(trace, attempt) || r.Context().Err() != nil {
@@ -878,7 +929,7 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 				h.Pool.ReleaseModel(acc, model)
 				h.Pool.ReportFailure(acc, 0, pk.err.Error(), skey, model)
 				h.releaseBusySlot(model)
-				h.noteAttemptOutcome(model, false)
+				h.noteAttemptOutcome(model, transportOutcome(pk.err))
 				trace.finishAttempt(http.StatusBadGateway, errKindOf(pk.err), pk.err.Error())
 				lastStatus, lastBody = http.StatusBadGateway, pk.err.Error()
 				if h.transportRetryExhausted(trace, attempt) || r.Context().Err() != nil {
@@ -892,7 +943,7 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 				_ = resp.Body.Close()
 				h.Pool.ReleaseModel(acc, model)
 				h.releaseBusySlot(model)
-				h.noteAttemptOutcome(model, false)
+				h.noteAttemptOutcome(model, gateSkip)
 				lastStatus, lastBody = http.StatusBadGateway, modelMismatchJSON(model, pk.model)
 				trace.finishAttempt(http.StatusBadGateway, "model_mismatch", "上游把模型 "+model+" 换成了 "+pk.model)
 				h.logCall(acc, model, http.StatusBadGateway, time.Since(started), "模型回落，丢弃并换号")
@@ -912,9 +963,9 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 		lastStatus, lastBody = resp.Status, body
 		fault := pool.Classify(resp.Status, body)
 		trace.finishAttempt(resp.Status, faultKind(fault), body)
-		h.Pool.ReportFailure(acc, resp.Status, body, skey, model)
+		h.Pool.ReportFailureRetryAfter(acc, resp.Status, body, skey, model, retryAfterOf(resp.Header))
 		h.releaseBusySlot(model)
-		h.noteAttemptOutcome(model, pool.Classify(resp.Status, body) == pool.FaultUpstreamBusy)
+		h.noteAttemptOutcome(model, noteAttemptFaultKind(pool.Classify(resp.Status, body)))
 		if !shouldRetryFault(fault) || h.retryBudgetExhausted(trace, attempt, fault) {
 			break
 		}
@@ -933,7 +984,7 @@ func (h *Handler) chatStream(w http.ResponseWriter, r *http.Request, req map[str
 		return
 	}
 	h.releaseBusySlot(model)
-	h.noteAttemptOutcome(model, false)
+	h.noteAttemptOutcome(model, gateOK)
 	defer h.Pool.ReleaseModel(lastAcc, model)
 	defer lastResp.Body.Close()
 
@@ -1089,7 +1140,7 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 		a, err := h.acquireWithGrace(r.Context(), tried, model, skey)
 		if err != nil {
 			if len(tried) == 0 {
-				h.fail(w, r, "responses", model, nil, http.StatusServiceUnavailable, err.Error(), started)
+				h.fail(w, r, "responses", model, nil, acquireFailStatus(err), err.Error(), started)
 				return
 			}
 			break
@@ -1100,9 +1151,15 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 		rs, err := h.Upstream.Do(r.Context(), http.MethodPost, "chat/completions", a.Session, sreq, extra)
 		if err != nil {
 			h.Pool.ReleaseModel(a, model)
+			if upstream.IsNoProxyExit(err) {
+				h.releaseBusySlot(model)
+				trace.finishAttempt(http.StatusServiceUnavailable, "no_proxy_exit", err.Error())
+				lastStatus, lastBody = http.StatusServiceUnavailable, err.Error()
+				break
+			}
 			h.Pool.ReportFailure(a, 0, err.Error(), skey, model)
 			h.releaseBusySlot(model)
-			h.noteAttemptOutcome(model, false)
+			h.noteAttemptOutcome(model, transportOutcome(err))
 			trace.finishAttempt(0, errKindOf(err), err.Error())
 			lastStatus, lastBody = http.StatusBadGateway, err.Error()
 			if h.transportRetryExhausted(trace, attempt) || r.Context().Err() != nil {
@@ -1119,7 +1176,7 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 				h.Pool.ReleaseModel(a, model)
 				h.Pool.ReportFailure(a, 0, pk.err.Error(), skey, model)
 				h.releaseBusySlot(model)
-				h.noteAttemptOutcome(model, false)
+				h.noteAttemptOutcome(model, transportOutcome(pk.err))
 				trace.finishAttempt(http.StatusBadGateway, errKindOf(pk.err), pk.err.Error())
 				lastStatus, lastBody = http.StatusBadGateway, pk.err.Error()
 				if h.transportRetryExhausted(trace, attempt) || r.Context().Err() != nil {
@@ -1133,7 +1190,7 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 				_ = rs.Body.Close()
 				h.Pool.ReleaseModel(a, model)
 				h.releaseBusySlot(model)
-				h.noteAttemptOutcome(model, false)
+				h.noteAttemptOutcome(model, gateSkip)
 				lastStatus, lastBody = http.StatusBadGateway, modelMismatchJSON(model, pk.model)
 				trace.finishAttempt(http.StatusBadGateway, "model_mismatch", "上游把模型 "+model+" 换成了 "+pk.model)
 				h.logCall(a, model, http.StatusBadGateway, time.Since(started), "模型回落，丢弃并换号")
@@ -1153,9 +1210,9 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 		lastStatus, lastBody = rs.Status, body
 		fault := pool.Classify(rs.Status, body)
 		trace.finishAttempt(rs.Status, faultKind(fault), body)
-		h.Pool.ReportFailure(a, rs.Status, body, skey, model)
+		h.Pool.ReportFailureRetryAfter(a, rs.Status, body, skey, model, retryAfterOf(rs.Header))
 		h.releaseBusySlot(model)
-		h.noteAttemptOutcome(model, pool.Classify(rs.Status, body) == pool.FaultUpstreamBusy)
+		h.noteAttemptOutcome(model, noteAttemptFaultKind(pool.Classify(rs.Status, body)))
 		if !shouldRetryFault(fault) || h.retryBudgetExhausted(trace, attempt, fault) {
 			break
 		}
@@ -1173,7 +1230,7 @@ func (h *Handler) responsesStream(w http.ResponseWriter, r *http.Request, chatRe
 		return
 	}
 	h.releaseBusySlot(model)
-	h.noteAttemptOutcome(model, false)
+	h.noteAttemptOutcome(model, gateOK)
 	defer h.Pool.ReleaseModel(acc, model)
 	defer resp.Body.Close()
 
@@ -1318,8 +1375,9 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 		a, err := h.acquireWithGrace(r.Context(), tried, model, skey)
 		if err != nil {
 			if len(tried) == 0 {
-				h.noteFail(r, "messages", model, nil, http.StatusServiceUnavailable, err.Error(), started)
-				writeAnthropicErr(w, http.StatusServiceUnavailable, err.Error())
+				st := acquireFailStatus(err)
+				h.noteFail(r, "messages", model, nil, st, err.Error(), started)
+				writeAnthropicErr(w, st, err.Error())
 				return
 			}
 			break
@@ -1330,9 +1388,15 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 		rs, err := h.Upstream.Do(r.Context(), http.MethodPost, "chat/completions", a.Session, sreq, extra)
 		if err != nil {
 			h.Pool.ReleaseModel(a, model)
+			if upstream.IsNoProxyExit(err) {
+				h.releaseBusySlot(model)
+				trace.finishAttempt(http.StatusServiceUnavailable, "no_proxy_exit", err.Error())
+				lastStatus, lastBody = http.StatusServiceUnavailable, err.Error()
+				break
+			}
 			h.Pool.ReportFailure(a, 0, err.Error(), skey, model)
 			h.releaseBusySlot(model)
-			h.noteAttemptOutcome(model, false)
+			h.noteAttemptOutcome(model, transportOutcome(err))
 			trace.finishAttempt(0, errKindOf(err), err.Error())
 			lastStatus, lastBody = http.StatusBadGateway, err.Error()
 			if h.transportRetryExhausted(trace, attempt) || r.Context().Err() != nil {
@@ -1349,7 +1413,7 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 				h.Pool.ReleaseModel(a, model)
 				h.Pool.ReportFailure(a, 0, pk.err.Error(), skey, model)
 				h.releaseBusySlot(model)
-				h.noteAttemptOutcome(model, false)
+				h.noteAttemptOutcome(model, transportOutcome(pk.err))
 				trace.finishAttempt(http.StatusBadGateway, errKindOf(pk.err), pk.err.Error())
 				lastStatus, lastBody = http.StatusBadGateway, pk.err.Error()
 				if h.transportRetryExhausted(trace, attempt) || r.Context().Err() != nil {
@@ -1363,7 +1427,7 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 				_ = rs.Body.Close()
 				h.Pool.ReleaseModel(a, model)
 				h.releaseBusySlot(model)
-				h.noteAttemptOutcome(model, false)
+				h.noteAttemptOutcome(model, gateSkip)
 				lastStatus, lastBody = http.StatusBadGateway, modelMismatchMessage(model, pk.model)
 				trace.finishAttempt(http.StatusBadGateway, "model_mismatch", "上游把模型 "+model+" 换成了 "+pk.model)
 				h.logCall(a, model, http.StatusBadGateway, time.Since(started), "模型回落，丢弃并换号")
@@ -1383,9 +1447,9 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 		lastStatus, lastBody = rs.Status, body
 		fault := pool.Classify(rs.Status, body)
 		trace.finishAttempt(rs.Status, faultKind(fault), body)
-		h.Pool.ReportFailure(a, rs.Status, body, skey, model)
+		h.Pool.ReportFailureRetryAfter(a, rs.Status, body, skey, model, retryAfterOf(rs.Header))
 		h.releaseBusySlot(model)
-		h.noteAttemptOutcome(model, pool.Classify(rs.Status, body) == pool.FaultUpstreamBusy)
+		h.noteAttemptOutcome(model, noteAttemptFaultKind(pool.Classify(rs.Status, body)))
 		if !shouldRetryFault(fault) || h.retryBudgetExhausted(trace, attempt, fault) {
 			break
 		}
@@ -1404,7 +1468,7 @@ func (h *Handler) anthropicStream(w http.ResponseWriter, r *http.Request, chatRe
 		return
 	}
 	h.releaseBusySlot(model)
-	h.noteAttemptOutcome(model, false)
+	h.noteAttemptOutcome(model, gateOK)
 	defer h.Pool.ReleaseModel(acc, model)
 	defer resp.Body.Close()
 
@@ -1498,7 +1562,7 @@ func (h *Handler) passthrough(suffix, kind string) http.HandlerFunc {
 			acc, err := h.acquireWithGrace(r.Context(), tried, model, "")
 			if err != nil {
 				if len(tried) == 0 {
-					h.fail(w, r, kind, model, nil, http.StatusServiceUnavailable, err.Error(), started)
+					h.fail(w, r, kind, model, nil, acquireFailStatus(err), err.Error(), started)
 					return
 				}
 				break
@@ -1509,9 +1573,15 @@ func (h *Handler) passthrough(suffix, kind string) http.HandlerFunc {
 			resp, err := h.Upstream.Do(r.Context(), http.MethodPost, suffix, acc.Session, payload, nil)
 			if err != nil {
 				h.Pool.ReleaseModel(acc, model)
+				if upstream.IsNoProxyExit(err) {
+					h.releaseBusySlot(model)
+					trace.finishAttempt(http.StatusServiceUnavailable, "no_proxy_exit", err.Error())
+					lastStatus, lastBody = http.StatusServiceUnavailable, err.Error()
+					break
+				}
 				h.Pool.ReportFailure(acc, 0, err.Error(), "", model)
 				h.releaseBusySlot(model)
-				h.noteAttemptOutcome(model, false)
+				h.noteAttemptOutcome(model, transportOutcome(err))
 				trace.finishAttempt(0, errKindOf(err), err.Error())
 				lastStatus, lastBody = http.StatusBadGateway, err.Error()
 				if h.transportRetryExhausted(trace, attempt) || r.Context().Err() != nil {
@@ -1546,7 +1616,7 @@ func (h *Handler) passthrough(suffix, kind string) http.HandlerFunc {
 				}
 				trace.finishAttempt(http.StatusOK, "", "")
 				h.releaseBusySlot(model)
-				h.noteAttemptOutcome(model, false)
+				h.noteAttemptOutcome(model, gateOK)
 				h.Pool.ReportSuccess(acc, "", model, pts)
 				rec := usage.Record{
 					Account: acc.Name, Model: model, Kind: kind, Status: 200,
@@ -1572,9 +1642,9 @@ func (h *Handler) passthrough(suffix, kind string) http.HandlerFunc {
 			lastStatus, lastBody = resp.Status, out
 			fault := pool.Classify(resp.Status, out)
 			trace.finishAttempt(resp.Status, faultKind(fault), out)
-			h.Pool.ReportFailure(acc, resp.Status, out, "", model)
+			h.Pool.ReportFailureRetryAfter(acc, resp.Status, out, "", model, retryAfterOf(resp.Header))
 			h.releaseBusySlot(model)
-			h.noteAttemptOutcome(model, pool.Classify(resp.Status, out) == pool.FaultUpstreamBusy)
+			h.noteAttemptOutcome(model, noteAttemptFaultKind(pool.Classify(resp.Status, out)))
 			if !shouldRetryFault(fault) || h.retryBudgetExhausted(trace, attempt, fault) {
 				break
 			}
@@ -1759,6 +1829,11 @@ func (h *Handler) record(r usage.Record) {
 	if h.Ledger != nil {
 		h.Ledger.Record(r)
 	}
+	// 代理池 token 统计：Do 里已按状态记过成功（Requests/Success），这里补记本次
+	// 成功请求的 usage token（只在成功记录上补，失败不补）。
+	if r.Status == http.StatusOK && r.Account != "" && h.Upstream != nil {
+		h.Upstream.NoteProxySuccessUID(r.Account, r.Prompt+r.Completion)
+	}
 }
 
 // fillAttemptTrace 把本次请求的换号重试轨迹（ctx 里的 attemptTrace）写进记录。
@@ -1773,6 +1848,8 @@ func fillAttemptTraceT(t *attemptTrace, r *usage.Record) {
 	if t == nil {
 		return
 	}
+	// 本次请求累计 usage token（代理池吞吐统计用；withAuth 的 EndRequest 读它）。
+	t.addTokens(r.Prompt + r.Completion)
 	attempts, trail := t.snapshot()
 	if attempts == 0 {
 		return

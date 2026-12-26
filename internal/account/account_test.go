@@ -70,3 +70,43 @@ func TestSessionQueryErrorEnvelope(t *testing.T) {
 		t.Errorf("错误类型/码不对: %#v", err)
 	}
 }
+
+// TestAccountClientGlobalProxyWired 账号服务客户端也要真正使用全局 proxy。
+func TestAccountClientGlobalProxyWired(t *testing.T) {
+	c := NewClient("https://account.example.com", "APP", "ak", "sk", "http://127.0.0.1:7890")
+	tr, ok := c.HTTP.Transport.(*http.Transport)
+	if !ok || tr.Proxy == nil {
+		t.Fatal("全局 proxy 应设置到账号服务客户端的 transport.Proxy")
+	}
+}
+
+// TestLoginByPasswordUsesAccountProxy 账号级出口按手机号生效：整条登录链走该出口 client。
+func TestLoginByPasswordUsesAccountProxy(t *testing.T) {
+	// 假账号服务：公钥 + 登录都回成功（不校验签名，只验路由）。
+	accSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login/account/getPuKey":
+			_, _ = io.WriteString(w, `{"code":"000000","data":{"pukey":"MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A","rcode":"r"}}`)
+		default:
+			_, _ = io.WriteString(w, `{"code":"000000","data":{"session":"sess-xyz","userid":"u1","phone":"13800000000"}}`)
+		}
+	}))
+	defer accSrv.Close()
+
+	c := NewClient(accSrv.URL, "APP", "ak", "sk", "")
+	// 账号级出口指向一个不可达地址：若真的走了它，登录必失败。
+	c.SetProxyLookup(func(loginID string) string {
+		if loginID == "13800000000" {
+			return "http://127.0.0.1:1"
+		}
+		return ""
+	})
+	// 用 PublicKey 走 proxy 分支验证：账号级出口被使用（连不上 → 报错）。
+	if _, _, err := c.publicKeyWithProxy(Identity{}, c.proxyFor("13800000000")); err == nil {
+		t.Fatal("账号级出口不可达时应报错（证明出口被真正使用）")
+	}
+	// 无账号级出口的号码仍走全局直连（不报错）。
+	if _, _, err := c.publicKeyWithProxy(Identity{}, c.proxyFor("13900000000")); err != nil {
+		t.Fatalf("无账号级出口应走全局直连成功: %v", err)
+	}
+}

@@ -41,13 +41,16 @@ type Options struct {
 	DeadModelTTL time.Duration
 	// ModelMismatchRetries 因模型回落额外重试的次数（0 = 走 max_retries）。
 	ModelMismatchRetries int
-	// BusyCool 上游服务级繁忙（全局 429）时给该账号的极短冷却（旧机制，默认 0 关闭）。
-	BusyCool float64
-	// ModelBusyCool 上游繁忙 429 的「账号 × 模型」级冷却基数（秒）：旧机制，默认 0 关闭
-	// （上游繁忙是 provider 全局拥塞，重试/错峰由 server 层 busyGate 负责）。
-	ModelBusyCool float64
-	// ModelBusyCoolMax 繁忙模型级冷却上限（秒）。
-	ModelBusyCoolMax float64
+	// BusyLadder 上游繁忙 429 的「账号 × 模型」级递增退避阶梯开关（默认开）。
+	//
+	// 开启时：首次命中退避 15s，连续命中逐级升档到 12h，成功一次清零；
+	// 同一退避窗口内重复命中不升档；冷却到期进入半开探测（只放 1 个并发）。
+	// 目的：同一批被限流的号不会被换号重试立刻再选中，避免把 429 重复打在
+	// 同一批号上；不罚整号、不罚其它模型。
+	BusyLadder bool
+	// BusyRateAvoid 非繁忙类 429（账号级频控）的「选号避让窗口」（秒）：
+	// 最近被这类 429 打回的号在窗口内排到候选后面，优先挑更久没被 429 的号。
+	BusyRateAvoid float64
 	// ModelUnavailableCool 上游「该模型暂无 provider」时的模型级冷却时长。
 	ModelUnavailableCool float64
 	// AutoPauseLowQuality 回落率达标的账号自动暂停选号。
@@ -72,9 +75,8 @@ func DefaultOptions() Options {
 		StickyTTL:        1800,
 		StickyMaxEntries: 2000,
 
-		BusyCool:             0,
-		ModelBusyCool:        0,
-		ModelBusyCoolMax:     60,
+		BusyLadder:           true,
+		BusyRateAvoid:        60,
 		ModelUnavailableCool: 90,
 
 		SessionProbeSeconds: 120,
@@ -103,8 +105,6 @@ type Pool struct {
 
 	// pendingState 从 state.json 读到的账号计数，待 ApplyState 合并到账号上。
 	pendingState map[string]map[string]any
-
-	pickSeq uint64
 
 	// dead 模型级「已下架」台账（见 deadmodel.go）：404 罚模型、不罚账号。
 	deadMu sync.Mutex
@@ -270,6 +270,23 @@ func (p *Pool) Get(name string) *Account {
 	return p.byName[name]
 }
 
+// UIDForSession 按登录态（session）反查账号名。供代理池按账号固定分组用：
+// upstream 全链路只传 session 字符串，需要还原成 uid 才能做「账号—IP」映射。
+// 找不到返回空串（调用方按直连/兜底处理）。247 个号线性扫描开销可忽略。
+func (p *Pool) UIDForSession(session string) string {
+	if session == "" {
+		return ""
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for _, n := range p.order {
+		if a, ok := p.byName[n]; ok && a.Session == session {
+			return a.Name
+		}
+	}
+	return ""
+}
+
 // All 返回全部账号（稳定顺序）。
 func (p *Pool) All() []*Account {
 	p.mu.RLock()
@@ -342,11 +359,12 @@ func (p *Pool) Acquire(exclude []string, model string, sessionKey string) (*Acco
 	// 1) 粘性命中
 	if sessionKey != "" {
 		if name := p.Sticky().Get(sessionKey); name != "" && !skip[name] {
-			if a := p.Get(name); a != nil && a.HealthyForModel(model) && !p.floorBlocked(a, model) {
+			if a := p.Get(name); a != nil && a.HealthyForModel(model) && !p.floorBlocked(a, model) && p.busyProbeAllowed(a, model) {
 				if !opts.PreferDaily || pickTier(a, opts.DailyTailPoints) == 0 || !p.hasBetterDailyTier(a, model, skip) {
 					if a.AcquireInflightModel(opts.MaxInFlight, model) {
 						a.Touch()
 						p.bumpSeq(a)
+						p.claimBusyProbe(a, model)
 						return a, nil
 					}
 				}
@@ -358,11 +376,26 @@ func (p *Pool) Acquire(exclude []string, model string, sessionKey string) (*Acco
 	all := p.All()
 	candidates := make([]*Account, 0, len(all))
 	for _, a := range all {
-		if skip[a.Name] || !a.HealthyForModel(model) || p.floorBlocked(a, model) {
+		if skip[a.Name] || !a.HealthyForModel(model) || p.floorBlocked(a, model) || !p.busyProbeAllowed(a, model) {
 			continue
 		}
 		candidates = append(candidates, a)
 	}
+	// 近期被「非繁忙类 429」打回的号在候选里降层：有干净的号时只选干净的，
+	// 全是被 429 过的号时才照常从全部里选（不阻塞）。
+	// 上游按账号频控时，换号重试不该立刻又挑回刚被限流的同一批号。
+	if opts.BusyRateAvoid > 0 && len(candidates) > 1 {
+		clean := make([]*Account, 0, len(candidates))
+		for _, a := range candidates {
+			if a.UpstreamRateLeft() <= 0 {
+				clean = append(clean, a)
+			}
+		}
+		if len(clean) > 0 {
+			candidates = clean
+		}
+	}
+
 	if len(candidates) == 0 {
 		// 全冷却时从「非禁用、非暂停、非额度耗尽」的软冷却/熔断账号里选最早到期者顶班。
 		fallback := make([]*Account, 0)
@@ -372,10 +405,20 @@ func (p *Pool) Acquire(exclude []string, model string, sessionKey string) (*Acco
 			}
 			// 模型回落冷却与「账号整体冷却」不同：它说明这个号对这个模型就是坏的，
 			// 兜底再试一次只会再交付一次错模型。宁可 503，也不绕开这层保护。
-			// 但「上游繁忙」的模型级冷却（Busy）是瞬时负载、不是账号坏了：全池无候选时
-			// 允许兜底借用，避免高峰期大量号处于 busy 冷却时直接把池子判空 → 全线 503。
-			if a.ModelCooled(model) && !a.ModelBusyCooled(model) {
-				continue
+			// 「上游繁忙」的模型级冷却（Busy）：BusyLadder 开启时**不再兜底借用**——
+			// 退避阶梯的意义就是不让重试在几秒内打回同一批被限流的号；全池都在退避时
+			// 由请求层 NextBusyRecovery 等到最早恢复的号再试。仅当 BusyLadder 关闭
+			// （旧行为）时允许兜底借用，避免高峰期直接 503。
+			if a.ModelCooled(model) {
+				if !a.ModelBusyCooled(model) {
+					continue
+				}
+				if opts.BusyLadder {
+					continue
+				}
+				if st, _, _ := a.ModelBusyState(model); st >= 3 {
+					continue
+				}
 			}
 			if p.floorBlocked(a, model) {
 				continue
@@ -394,6 +437,11 @@ func (p *Pool) Acquire(exclude []string, model string, sessionKey string) (*Acco
 			if bi != bj {
 				return !bi
 			}
+			// 近期被非繁忙 429 打回的号也排后：优先挑更久没被限流的号。
+			ri, rj := fallback[i].UpstreamRateLeft() > 0, fallback[j].UpstreamRateLeft() > 0
+			if ri != rj {
+				return !ri
+			}
 			li, lj := p.cooldownLeft(fallback[i]), p.cooldownLeft(fallback[j])
 			if bi { // 兜底借用的繁忙号：优先挑离解冻最近的
 				li = maxF(li, fallback[i].ModelCoolLeft(model))
@@ -405,6 +453,7 @@ func (p *Pool) Acquire(exclude []string, model string, sessionKey string) (*Acco
 			if a.AcquireInflightModel(opts.MaxInFlight, model) {
 				a.Touch()
 				p.bumpSeq(a)
+				p.claimBusyProbe(a, model)
 				return a, nil
 			}
 		}
@@ -490,7 +539,104 @@ func (p *Pool) Acquire(exclude []string, model string, sessionKey string) (*Acco
 	}
 	chosen.Touch()
 	p.bumpSeq(chosen)
+	p.claimBusyProbe(chosen, model)
 	return chosen, nil
+}
+
+// busyProbeAllowed 该账号×模型此刻是否允许被选中。
+//
+// 繁忙退避阶梯（BusyLadder）下：退避到期后进入「半开探测」——同一账号×模型
+// 同时只放 1 个请求去试（AcquireBusyProbe 占一个 30s 租约），其它并发请求先
+// 选别的号；探测失败会立刻升档重新退避，成功则 ClearModelBusy 清零。
+// 避免退避到期瞬间一批并发请求同时涌向同一个刚被限流的号。
+func (p *Pool) busyProbeAllowed(a *Account, model string) bool {
+	if a == nil || !p.Options().BusyLadder {
+		return true
+	}
+	// 只有「曾经繁忙过、当前已不在退避窗口」的账号才需要探测租约。
+	// 从未繁忙过的号（busyStreak==0 且无冷却）直接放行，零开销。
+	streak, cooled, _ := a.ModelBusyState(model)
+	if streak == 0 || cooled {
+		return true
+	}
+	return !a.BusyProbeBusy(model)
+}
+
+// claimBusyProbe 选中后真正占探测租约（候选筛选阶段只读检查、不占位，
+// 避免把没被选中的候选也锁住）。返回该账号是否因此进入了探测态，
+// 调用方在本次尝试结束时若失败已由 CoolModelBusy 升档（清租约在升档前），
+// 成功由 ClearModelBusy 清租约；这里只需在读租约前占位。
+func (p *Pool) claimBusyProbe(a *Account, model string) {
+	if a == nil || !p.Options().BusyLadder {
+		return
+	}
+	streak, cooled, _ := a.ModelBusyState(model)
+	if streak == 0 || cooled {
+		return
+	}
+	a.AcquireBusyProbe(model)
+}
+
+// NextBusyRecovery 该模型下一个「可用时刻」的最短等待（秒）：
+// 遍历候选账号，取它们 busy 退避到期时刻里最早的一个。
+// 返回 0 表示没有可等待的退避（没有候选是因为其它原因，比如全部额度耗尽）。
+//
+// 用途：全池都处于 busy 退避时，请求层不该立刻 503，也不该硬打退避中的号，
+// 而是等到最早那个号恢复再试。
+//
+// 两类可等待的目标：
+//   - 还在 busy 退避窗口里（ModelBusyCooled）→ 等它的退避到期（取最短）；
+//   - 退避已到期、正被别的请求做半开探测（probe 租约占用中）→ 等那次探测出结论
+//     （取 probe 租约剩余，通常几百毫秒）；它一结束要么成功清零、要么升档。
+func (p *Pool) NextBusyRecovery(model string, exclude []string) float64 {
+	skip := make(map[string]bool, len(exclude))
+	for _, n := range exclude {
+		skip[n] = true
+	}
+	best := 0.0
+	consider := func(left float64) {
+		if left <= 0 {
+			return
+		}
+		if best == 0 || left < best {
+			best = left
+		}
+	}
+	for _, a := range p.All() {
+		if skip[a.Name] || !a.Enabled || a.Paused || !a.HasSession() {
+			continue
+		}
+		if a.ModelBusyCooled(model) {
+			consider(a.ModelCoolLeft(model))
+			continue
+		}
+		if streak, _, _ := a.ModelBusyState(model); streak > 0 {
+			if left := a.BusyProbeLeft(model); left > 0 {
+				consider(left)
+			}
+		}
+	}
+	return best
+}
+
+// AnyBusyRecovered 是否有「退避已到期、可以再试」的 busy 账号（可选排除名单）：
+// 用于请求层在全池退避等待结束后判断能不能再从全部号里选一次。
+// 只认 streak>0 且当前不在退避窗口、也没有被别的请求占着探测租约的号。
+func (p *Pool) AnyBusyRecovered(model string, exclude []string) bool {
+	skip := make(map[string]bool, len(exclude))
+	for _, n := range exclude {
+		skip[n] = true
+	}
+	for _, a := range p.All() {
+		if skip[a.Name] || !a.Enabled || a.Paused || !a.HasSession() {
+			continue
+		}
+		streak, cooled, _ := a.ModelBusyState(model)
+		if streak > 0 && !cooled && !a.BusyProbeBusy(model) {
+			return true
+		}
+	}
+	return false
 }
 
 // SuspectAccounts 当前处于「登录态存疑」的账号（供 server 复核）。
@@ -534,9 +680,14 @@ func (p *Pool) Release(a *Account) {
 }
 
 // ReleaseModel 释放一个在途名额并扣掉该模型对应的在途计数（新入口，推荐）。
+//
+// 同时释放该「账号 × 模型」的半开探测租约：attempt 已结束（成功由 ClearModelBusy
+// 清零、429 由 CoolModelBusy 升档），若本次非 busy 失败（400/502/客户端取消），
+// 不释放会让这个号白白冻结 30s（租约 TTL）→ 池子变小 → 放大 429。
 func (p *Pool) ReleaseModel(a *Account, model string) {
 	if a != nil {
 		a.ReleaseInflightModel(model)
+		a.ReleaseBusyProbe(model)
 	}
 }
 
@@ -636,6 +787,12 @@ func (p *Pool) ResetModelQualityAll() int {
 
 // ReportFailure 失败一次：按错误分类决定账号处置。
 func (p *Pool) ReportFailure(a *Account, status int, body, sessionKey, model string) {
+	p.ReportFailureRetryAfter(a, status, body, sessionKey, model, 0)
+}
+
+// ReportFailureRetryAfter 同 ReportFailure，另带上游 Retry-After（秒，0 = 没有）。
+// 仅对「上游繁忙 429」生效：Retry-After 比阶梯给的退避更长时取更长者。
+func (p *Pool) ReportFailureRetryAfter(a *Account, status int, body, sessionKey, model string, retryAfter float64) {
 	if a == nil {
 		return
 	}
@@ -654,23 +811,29 @@ func (p *Pool) ReportFailure(a *Account, status int, body, sessionKey, model str
 	// 429「模型服务当前繁忙」是上游 provider（iflytek-spark-loomy-2）的全局拥塞，
 	// 与账号无关：2026-12-25 实测同一波繁忙里 9~15 个不同账号、不同模型、不同
 	// 客户端全部 429；空闲窗口里同账号 6 并发 + 不同账号 10 并发共 19 个请求全 200。
-	// 因此默认**完全不碰账号状态**（不计失败、不解绑会话粘性、不写 busyStreak/模型
-	// 冷却）——否则每一波上游繁忙都会把全池账号的失败率/冷却状态污染一遍，且繁忙
-	// 结束后账号仍被锁几十秒。重试与错峰交给 server 层 busyGate。
-	// 只有显式配置了 model_busy_cooldown_seconds / busy_cooldown_seconds > 0 时，
-	// 才保留旧版账号级繁忙冷却（默认均为 0）。
+	//
+	// 处置（BusyLadder 默认开）：只做「账号 × 模型」级**递增退避阶梯**——首次 15s，
+	// 连续命中逐级升档到 12h，成功一次清零；不罚整号（不计 Failures、不解绑粘性、
+	// 不熔断）。这样同一批刚被限流的号不会被换号重试在几秒内反复选中（正是
+	// 2026-12-25 日志里「9~15 次尝试全打在同一批 429 号上」的根因），同时不影响
+	// 其它模型与同号其它请求。显式关闭（busy_ladder=false）时退回旧行为：只由
+	// server 层 busyGate 错峰，不碰账号状态。
 	if class == FaultUpstreamBusy {
-		cooled := false
-		if opts.ModelBusyCool > 0 && model != "" {
-			a.CoolModelBusy(model, opts.ModelBusyCool, opts.ModelBusyCoolMax, truncate(body, 120))
-			cooled = true
-		} else if opts.BusyCool > 0 {
-			a.Cool(opts.BusyCool, CoolSoft, truncate(body, 120))
-			cooled = true
-		}
-		if cooled {
+		if model != "" && opts.BusyLadder {
+			a.CoolModelBusyRetryAfter(model, 0, 0, retryAfter, truncate(body, 120))
 			p.dirty.Store(true)
 		}
+		return
+	}
+
+	// 上游 5xx（502 Bad Gateway HTML 等）是上游网关/推理集群的全局故障：
+	// 2026-12-25 的 42 次 502 尝试分散在 42 个不同账号上，不是账号问题。
+	// 旧实现走 NoteError 给「连续 5 次」熔断该号——一个上游抖一轮会把好号
+	// 逐个熔断，池子变小又放大 429。改为不罚账号（不熔断、不冷却、不解绑粘性、
+	// 不计 Failures），由 server 层降速闸 gateFault 统一降速、重试按 busy 预算
+	// 换号；只记录 last_error 供面板展示当前状态（成功即清）。
+	if class == FaultServer {
+		a.SetLastError(fmt.Sprintf("http %d: %s", status, truncate(body, 160)))
 		return
 	}
 
@@ -695,8 +858,11 @@ func (p *Pool) ReportFailure(a *Account, status int, body, sessionKey, model str
 		a.CoolModel(model, opts.ModelUnavailableCool, "上游模型暂不可用")
 	case FaultRateLimit:
 		a.CoolSoft(opts.SoftRateBase, opts.SoftRateMax, truncate(body, 120), ResetAtFromBody(body))
-		// 备注：此刻「账号整体」软冷却，其它模型也一并暂停 —— 429 非繁忙类是否账号级
-		// 仍有争议（2026-12-22 这一天没有出现非繁忙 429），保持现状不动。
+		// 账号级频控：除软冷却外，在选号侧记一个短避让窗口，避免换号重试立刻
+		// 又挑回刚刚被 429 的这批号（区分于「繁忙 429」的模型级退避阶梯）。
+		if opts.BusyRateAvoid > 0 {
+			a.NoteUpstreamRate(opts.BusyRateAvoid)
+		}
 	case FaultSession:
 		// 登录态失效：Loomy 没有 refresh token，只能重新登录。
 		//
@@ -711,8 +877,6 @@ func (p *Pool) ReportFailure(a *Account, status int, body, sessionKey, model str
 		if opts.SessionDropHits > 0 && hits >= opts.SessionDropHits {
 			p.DropSession(a, fmt.Sprintf("登录态失效（连续 %d 次被上游拒绝，需重新登录）", hits))
 		}
-	case FaultServer:
-		a.NoteError(opts.BreakerThreshold, opts.BreakerBase, opts.BreakerMax)
 	case FaultClient:
 		// 客户端问题：不罚账号
 	default:
@@ -745,7 +909,6 @@ func (p *Pool) cooldownLeft(a *Account) float64 {
 }
 
 func (p *Pool) bumpSeq(a *Account) {
-	p.pickSeq++
 	a.rt.mu.Lock()
 	a.rt.lastUsed = nowF()
 	a.rt.mu.Unlock()

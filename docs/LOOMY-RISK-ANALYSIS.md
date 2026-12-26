@@ -20,7 +20,7 @@
    - **429 繁忙**：上游集群容量问题，与是否使用非官方客户端无关（我们的数据和实测都指向时段性拥塞，夜间明显缓解，白天恢复 11%~19%）。修复方向是错峰与时间预算（已在上一轮改动完成），无法靠伪造客户端头消除。
      > 澄清措辞：多试几次（重试预算）**不能**提高上游对同一波拥塞的放行率，它的作用是让请求跨过几十秒的瞬时抖动；而 `busyGate` 错峰能减少「同一秒并发补打把 429 放大」的副作用。不要期待拉高重试次数显著降低上游 429 总量。
    - **风控**：与请求形态/设备证据/行为频率有关，风险来自长期、高频、缺少原生设备凭证的调用。应该做的是**降低暴露面、控制频率、不要伪造拿不到的凭证**，而不是试图「绕过检测」（伪造 `X-Loomy-Risk-Authorized` 反而有明确负面证据）。
-5. 本网关当前仍会在上游请求里发送一些「非原生」信号：同时发 `token` 和 `Authorization: Bearer`、`loomy-version: 2.0.0`、**没有** `X-Loomy-Device-Token` / `X-Loomy-Risk-Authorized`、`traceparent` 无签名、`X-Loomy-Client` 固定在降级版本 `2.0.0`、`X-Loomy-Device-ID` 默认不发。是否需要/能够对齐，下文逐项分析。
+5. 报告写作时网关仍会发一些「非原生」信号；**已对齐**：不再发 `token`/`loomy-version`（`legacy_headers=false`）、`X-Loomy-Client` 默认 `loomy-desktop/2.0.2`、`X-Loomy-Request-Purpose`/`ChatId`/`MsgId`/`TurnId` 默认补；仍无法提供 `X-Loomy-Device-Token` / `X-Loomy-Risk-Authorized` / 签名 `traceparent`（不伪造，见 C 组）。
 
 ---
 
@@ -174,22 +174,22 @@
 
 | 项 | 现状 | 建议 |
 |---|---|---|
-| 重试风暴 | `busy_retries=6`→已调 12 + `busyGate` 同模型错峰 | 保持；业务低峰（夜间）可更积极，白天峰值用 `busy_retry_budget_ms=20s` 兜底（已加） |
-| 账号失败污染 | 已改为 provider 全局繁忙不计账号 | 保持；面板的 `failures` 如果还想干净，建议定时清理历史 busy 计数（可选） |
+| 重试风暴 | `busy_retries=12` + `busyGate` 同模型错峰 + 递增退避阶梯（`busy_ladder`，15s→…→12h）+ 半开探测；全池退避时请求等待最早恢复 | 保持；业务低峰（夜间）可更积极，白天峰值用 `busy_retry_budget_ms=20s` 兜底 |
+| 账号失败污染 | 已改为 provider 全局繁忙/上游 5xx 不计账号（不罚号、不熔断、不解绑粘性） | 保持 |
 | 429 客户端退避 | 已补 `Retry-After: 2` | 注意 Claude Code 等 SDK 对 429 有自带退避；真正兜底还是网关端 |
-| **流量削峰** | 无限制：247 号池白天峰值时，被 429 后仍以 15 次尝试 × 数百并发的规模打上游 | 建议加「**全池级 busy 降速闸**」：当某模型最近 N 秒内 429 占比 > 阈值时，限制该模型的并发上游尝试数（例如降到 1/2/4），等 429 占比回落再放开；这比逐请求退避更能减少把上游打得更满 |
-| **重试时间窗与客户端超时** | `timeout_seconds=3600` 但客户端常见 60s 超时，重试+排队可能超过 60s | 已加 `busy_retry_budget_ms`；建议同时统计「429 期间客户端 499 比例」，超过阈值时进一步降低重试次数（防止重试被算在 60s 里） |
+| **流量削峰** | 已做「全池级 busy 降速闸」（`poolgate.go`：按模型 60s 窗口统计不健康占比（429+5xx/传输 ÷ 429+5xx+200），偏高半速、很高最低速+平滑放行） | 已落地；按 `/metrics` 的 `loomy2api_pool_busy_ratio` 观察后调阈值 |
+| **重试时间窗与客户端超时** | `timeout_seconds=3600` 但客户端常见 60s 超时，重试+排队可能超过 60s | 已加 `busy_retry_budget_ms=20s`；可统计「429 期间客户端 499 比例」再决定是否收紧重试 |
 | 积分/额度查询频率 | 本网关 `quota_refresh_minutes=30`（247 号 × 2 次/30min ≈ 12 次/分钟）健康 | 不要再缩短；`daily-check-in` 每日一次；避免面板打开时全量刷新 |
 
 ### B. 协议层面：能与原生对齐的（低成本、无风险）
 
 | 项 | 建议 |
 |---|---|
-| `X-Loomy-Client` | 对齐真实客户端版本：改成 `loomy-desktop/2.0.2`（或根据抓包更新）；仅在无签名时原生会发 `-unmarked`，网关可配置选择发 `loomy-desktop/2.0.2`（注明这是声明，不是伪造签名）。**注意**：不要写 `loomy-desktop/2.0.0` 假装旧版，版本号和 `loomy-version` 组合在风控里可能被当作不一致。 |
-| `loomy-version` | 原生 2.0.x 不再发送该头；网关目前还发 `loomy-version: 2.0.0`。考虑默认不发（保持配置项可回退），减少「老版本指纹」。 |
-| `token` 双写 | 原生只发 `Authorization: Bearer`；`token` 是 1.x 遗留。建议默认不发（保留开关），降低与原生请求集合的差异。 |
-| `X-Loomy-Request-Purpose` | 原生对 chat/title/vision 等会带上用途头；网关可给 `/v1/chat/completions` 默认 `chat.message`（如配置开启），而非完全依赖客户端。验证对上游无副作用后启用。 |
-| `ChatId`/`MsgId`/`TurnId` | 原生每条请求带。网关可从请求体 `conversation_id`/`session_id` 派生稳定 `ChatId`，每请求生成 `MsgId`/`TurnId`（与粘性会话键一致即可）；是否真能加分未证实，但成本低。 |
+| `X-Loomy-Client` | ✅ 已做：默认对齐 `loomy-desktop/2.0.2`（可配）。**注意**：不要写 `loomy-desktop/2.0.0` 假装旧版，版本号和 `loomy-version` 组合在风控里可能被当作不一致。 |
+| `loomy-version` | 原生 2.0.x 不再发送该头。✅ 已做：默认不发（`legacy_headers=false` 时只发 Authorization Bearer）；保留开关可回退。 |
+| `token` 双写 | 原生只发 `Authorization: Bearer`；`token` 是 1.x 遗留。✅ 已做：默认不发（`legacy_headers` 保留开关）。 |
+| `X-Loomy-Request-Purpose` | ✅ 已做：默认给 `/v1/chat/completions` 补 `chat.message`（`headerExtras`）。 |
+| `ChatId`/`MsgId`/`TurnId` | ✅ 已做：`headerExtras` 默认补；由会话键派生稳定 `ChatId`，每请求生成 `MsgId`/`TurnId`。 |
 | 请求体小差异 | 原生 `stream:true` 时带 `stream_options:{include_usage:true}`、`store:false`；网关可评估是否需要补上（现网关已内部强制 stream 取数；`include_usage` 对 usage 统计有利）。 |
 
 ### C. 明确**不要做**的（会放大风险或违反对方风控设计）
@@ -204,7 +204,7 @@
 1. **控频 / 控并发**：
    - 非交互的批量任务（MCP/定时/后台 agent）白天 10:00–23:00 是上游 429 高发区，建议把重试/并发都降下来：例如单号在途 ≤1（已默认）、全池并发上限随 429 比率动态降速、夜间再释放。
    - 面板/脚本不要对 `/points/balance`、`/user/identity`、`/onboarding` 高频轮询；当前 30 分钟刷新可降到 60 分钟（247 号 × 2 次/小时 ≈ 8 次/分钟，远低于社区被风控的 960 次/天）。
-2. **分散出口 IP**（如果条件允许）：247 个账号从同一出口 IP 高并发访问是最显眼的关联信号；如果有多出口/代理，可按账号分散（网关已有 `proxy` 配置，账号级 proxy 优先）。注意 proxy 质量（不要把账号池和主机共享 IP 用来访问）。
+2. **分散出口 IP**：247 个账号从同一出口 IP 高并发访问是最显眼的关联信号；网关已落地**短效代理池**（`config.proxy_pool`，按账号固定分组走不同出口，见 `docs/PROXY-POOL.md`），另有账号级 `Account.Proxy` 与全局 `config.proxy` 兜底。注意 proxy 质量（不要把账号池和主机共享 IP 用来访问）。
 3. **每号一设备身份**：保持每号独立 `campus_device_id` + 可选的每号固定伪 `X-Loomy-Device-ID`（不读本机真机 id）；避免多个号共用同一设备指纹。
 4. **避免「伪装官方」和「全自动批量」同时出现**：若请求头看起来像 2.0.2 原生但行为是每 0.2 秒数百次脚本、无真实对话节奏，反而更易被标记；保留合理节奏（请求间隔、失败退避、随机抖动）。
 5. **积分查询/签到**：只在必要时刷新额度，`points-summary`/`daily-check-in` 一天一次即可；不要为每个账号高频轮询 `/points/*`。
@@ -224,12 +224,12 @@
 
 | 优先级 | 动作 | 工作量 | 风险 |
 |---|---|---|---|
-| P0 | 保持上一轮改动：busyGate 错峰、busy_retries=12、`busy_retry_budget_ms=20s`、繁忙不罚账号、最终失败一行日志、429 响应 `Retry-After: 2` | ✅ 已完成 | 低 |
-| P1 | 全池级 busy 动态降速闸（`poolgate.go`：按模型 60s 窗口 429 占比自动降并发（健康不限并发；偏高 4；很高 1 + 平滑放行）；`/metrics` 暴露 `loomy2api_pool_busy_ratio` 等；面板保存配置热同步） | ✅ 已完成 | 低 |
+| P0 | busyGate 错峰、busy_retries=12、`busy_retry_budget_ms=20s`、繁忙不罚账号（只做「账号×模型」级递增退避阶梯）、最终失败一行日志、429 响应 `Retry-After: 2` | ✅ 已完成 | 低 |
+| P0 | 上游繁忙 429「账号×模型」级**递增退避阶梯**（`busy_ladder`，默认开）：15s→30s→1m→3m→5m→10m→15m→30m→1h→3h→6h→12h，成功清零；到期半开探测（同号同模型只放 1 并发）；全池退避时请求等待最早恢复（`NextBusyRecovery`） | ✅ 已完成 | 低 |
+| P1 | 全池级 busy 动态降速闸（`poolgate.go`：按模型 60s 窗口统计「上游不健康」占比 = 429 繁忙 + 5xx/传输故障 ÷ (429+5xx+200成功)，skip 样本不计入；健康不限并发；偏高半速；很高最低速 + 平滑放行；`/metrics` 暴露 `loomy2api_pool_busy_ratio` 等；面板保存配置热同步） | ✅ 已完成 | 低 |
 | P1 | 配置对齐原生：`X-Loomy-Client` 默认 2.0.2；新增 `legacy_headers`（默认 false，不再发 `token` / `loomy-version`）；`headerExtras` 默认补 `X-Loomy-Request-Purpose: chat.message`、`ChatId`/`MsgId`/`TurnId`；不发送本机真实 device-id | ✅ 已完成 | 低（可回滚） |
-| P2 | 额度查询降频（默认保持 30 分钟，可调到 60）；出口 IP 分散按账号 proxy；发现 401/100002/模型降级自动停号 | 待按部署环境配置 | 中 |
-| P2 | 额度/积分查询降频（30→60 分钟）、面板不主动全池刷 | 低 | 低 |
-| P2 | 出口 IP 分散（若有多代理；按账号 proxy），并观察 401/100002/降级指标自动停号 | 中 | 中（代理质量） |
+| P2 | 出口 IP 分散：短效代理池（`proxy_pool`，按账号固定分组 + 账号级 `Account.Proxy` + 全局 `proxy` 兜底，见 `docs/PROXY-POOL.md`） | ✅ 已完成（默认关闭，`enabled=false`） | 中（代理质量） |
+| P2 | 额度查询降频（默认保持 30 分钟，可调到 60）；发现 401/100002/模型降级自动停号 | 待按部署环境配置 | 中 |
 | P3 | 关于「官方客户端本地桥接」只做研究，不建议上线 | — | 高 |
 
 ---

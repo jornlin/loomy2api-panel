@@ -704,6 +704,68 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
 .acc .due-now { color: var(--warn); font-weight: 600; }
 /* 役龄超过客户端申请的 14 天：只提示「比估计的久」，不代表不可用 */
 .acc .stale-age { color: var(--warn); }
+
+/* ── 代理池页 ───────────────────────────────────────────────────── */
+#view-proxy .proxy-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 15px 17px 0; }
+#view-proxy .proxy-head h3 { font-size: 15px; font-weight: 620; }
+#view-proxy .proxy-head .grow { flex: 1; }
+.proxy-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ink-3); box-shadow: 0 0 0 3px var(--surface-2); flex: none; }
+.proxy-dot.on { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+.proxy-desc { margin: 7px 17px 0; color: var(--ink-3); font-size: 12.5px; line-height: 1.6; }
+.proxy-policy { display: flex; flex-wrap: wrap; gap: 6px; padding: 12px 17px 0; }
+.pchip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line-soft); color: var(--ink-2); font-size: 11.5px; white-space: nowrap; }
+.pchip b { color: var(--ink); font-weight: 600; font-family: var(--mono); }
+.pchip.mute { color: var(--ink-3); }
+#view-proxy .proxy-hero .kpis { border-top: 1px solid var(--line-soft); margin-top: 12px; }
+#view-proxy .kpis.k4 { padding: 14px 17px 16px; }
+#view-proxy .box > header .hint { margin-left: 8px; }
+#view-proxy .box > header .note { max-width: 42%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.proxy-set-btn { display: inline-flex; align-items: center; gap: 5px; padding: 5px 11px; font-size: 12.5px; }
+.proxy-set-btn svg { display: block; }
+.proxy-rem { min-width: 88px; }
+.proxy-rem .t { font-variant-numeric: tabular-nums; }
+.proxy-rem .bar { height: 3px; border-radius: 2px; background: var(--surface-2); overflow: hidden; margin-top: 4px; }
+.proxy-rem .bar i { display: block; height: 100%; border-radius: 2px; background: var(--ok); transition: width .4s ease; }
+.proxy-rem .bar.warn i { background: var(--warn); }
+.proxy-rem .bar.bad i { background: var(--bad); }
+.proxy-ev-wrap { max-height: 400px; overflow: auto; }
+.proxy-ev-empty { padding: 30px 16px; text-align: center; color: var(--ink-3); font-size: 12.5px; }
+.proxy-empty-hero { padding: 26px 17px; text-align: center; color: var(--ink-3); font-size: 13px; }
+.proxy-empty-hero b { color: var(--ink-2); font-weight: 550; }
+
+/* 代理池设置弹层 */
+.proxy-dlg { width: 720px; }
+.proxy-dlg .iconbtn { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: 1px solid var(--line); border-radius: 7px; background: transparent; color: var(--ink-3); cursor: pointer; }
+.proxy-dlg .iconbtn:hover { color: var(--ink); border-color: var(--line-soft); }
+.proxy-dlg > header { display: flex; align-items: center; gap: 12px; }
+.proxy-dlg > header .grow { flex: 1; }
+.proxy-dlg .body { padding: 0 20px 4px; }
+.ps-sec { padding: 17px 0 5px; border-bottom: 1px solid var(--line-soft); }
+.ps-sec:last-child { border-bottom: 0; }
+.ps-sec-h { display: flex; align-items: baseline; gap: 9px; margin-bottom: 12px; }
+.ps-sec-h h4 { font-size: 13px; font-weight: 620; }
+.ps-sec-h .hint { font-size: 11.5px; color: var(--ink-3); }
+.ps-sec label.fld { margin-bottom: 12px; }
+.ps-switch { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 11px 13px; background: var(--surface-2); border: 1px solid var(--line-soft); border-radius: 9px; margin-bottom: 13px; cursor: pointer; }
+.ps-switch .t { display: block; font-size: 13px; font-weight: 550; }
+.ps-switch .hint { display: block; font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
+.ps-switch input[type=checkbox] { width: 18px; height: 18px; flex: none; }
+.ps-sec .fld.proxy-provider-fld { max-width: 420px; }
+.ps-calc { background: var(--surface-2); border: 1px solid var(--line-soft); border-radius: 9px; padding: 11px 13px; margin-bottom: 14px; }
+.ps-calc .row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 12.5px; color: var(--ink-2); }
+.ps-calc .row b { font-family: var(--mono); color: var(--ink); font-weight: 600; }
+.ps-calc input { width: 70px; padding: 4px 8px; font-size: 12.5px; text-align: center; font-family: var(--mono); }
+.ps-calc .arrow { color: var(--ink-3); }
+.ps-calc .res { color: var(--accent); }
+.ps-calc .note { font-size: 11.5px; color: var(--ink-3); margin-top: 7px; }
+.proxy-dlg > footer { align-items: center; }
+.proxy-dlg > footer .note { color: var(--ink-3); font-size: 12px; }
+.proxy-dlg > footer .grow { flex: 1; }
+@media (max-width: 640px) {
+  .proxy-dlg .grid2 { grid-template-columns: 1fr; }
+  #view-proxy .proxy-head { align-items: flex-start; }
+  #view-proxy .box > header .note { max-width: 100%; }
+}
 </style>
 <body>
 <div class="shell">
@@ -728,6 +790,9 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
       <li><a href="#models" data-view="models">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.8 14 5v6L8 14.2 2 11V5z"/><path d="M2 5l6 3.2L14 5M8 8.2v6"/></svg>
         模型与档位</a></li>
+      <li><a href="#proxy" data-view="proxy">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="5.6"/><path d="M2.4 8h11.2M8 2.4c1.6 1.6 2.4 3.4 2.4 5.6S9.6 12 8 13.6C6.4 12 5.6 10.2 5.6 8S6.4 4 8 2.4z"/></svg>
+        代理池</a></li>
       <li><a href="#config" data-view="config">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.6v1.9M8 12.5v1.9M1.6 8h1.9M12.5 8h1.9M3.5 3.5l1.3 1.3M11.2 11.2l1.3 1.3M12.5 3.5l-1.3 1.3M4.8 11.2l-1.3 1.3"/></svg>
         配置</a></li>
@@ -1235,9 +1300,8 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
               <label class="fld"><span class="lb">连续失败熔断阈值</span><input name="breaker_threshold" type="number" min="1"></label>
               <label class="fld"><span class="lb">熔断基础时长（秒）</span><input name="breaker_cooldown_seconds" type="number" min="1"></label>
               <label class="fld"><span class="lb">熔断退避上限（秒）</span><input name="breaker_cooldown_max_seconds" type="number" min="1"></label>
-              <label class="fld"><span class="lb">上游繁忙模型级冷却基数（秒）</span><input name="model_busy_cooldown_seconds" type="number" min="0"><span class="hint">默认 0 = 关闭（该 429 是 provider 全局拥塞，由共享闸门错峰重试，不再罚账号）；>0 才启用旧版「该号 × 该模型」冷却</span></label>
-              <label class="fld"><span class="lb">上游繁忙模型级冷却上限（秒）</span><input name="model_busy_cooldown_max_seconds" type="number" min="0"><span class="hint">默认 60（仅上一项 >0 时生效）</span></label>
             </div>
+            <div class="switch"><span class="lb">上游繁忙 429（模型服务当前繁忙）递增退避阶梯：15s→30s→1m→3m→5m→10m→15m→30m→1h→3h→6h→12h，成功清零，到期半开探测（推荐开）</span><input type="checkbox" name="busy_ladder"></div>
             <h4 class="sub">调度与存储</h4>
             <div class="grid3">
               <label class="fld"><span class="lb">加权候选短名单大小</span><input name="pick_top_n" type="number" min="1"></label>
@@ -1247,10 +1311,10 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
               <label class="fld"><span class="lb">登录态役龄播报阈值（天）</span>
                 <input name="session_renew_before_days" type="number" min="0">
                 <span class="hint">到点在日志播报一次（默认 14）；本地到期日是估计值，不作判据</span></label>
-              <label class="fld"><span class="lb">全局出口代理</span><input name="proxy" placeholder="http://127.0.0.1:7890"><span class="hint">[重启] 账号级 proxy 优先</span></label>
+              <label class="fld"><span class="lb">全局出口代理</span><input name="proxy" placeholder="http://127.0.0.1:7890"><span class="hint">[重启] 直连时的兜底出口；账号级 proxy 与代理池优先</span></label>
               <label class="fld"><span class="lb">凭证目录 / 状态文件 / 日志目录</span>
-                <div class="inline"><input name="auth_dir" placeholder="./auths"><input name="state_file" placeholder="./data/state.json"><input name="log_dir" placeholder="./logs"></div>
-                <span class="hint">[重启] 三个路径</span></label>
+                <div class="inline"><input name="auth_dir" placeholder="./auths"><input name="state_file" placeholder="./data/state.json"></div>
+                <span class="hint">[重启] 两个路径</span></label>
             </div>
             <h4 class="sub">日志</h4>
             <div class="switch"><span class="lb">记录每请求一行日志</span><input type="checkbox" name="log_requests"></div>
@@ -1265,6 +1329,65 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
           <button type="submit" class="primary" id="btnCfgSave">保存配置</button>
         </div>
       </form>
+    </section>
+
+    <!-- 代理池 -->
+    <section class="view" id="view-proxy" hidden>
+      <div class="box proxy-hero">
+        <div class="proxy-head">
+          <span class="proxy-dot" id="proxyDot" aria-hidden="true"></span>
+          <h3>短效代理池</h3>
+          <span class="tag mute" id="proxyStateTag">未启用</span>
+          <span class="grow"></span>
+          <button type="button" class="xs ghost" id="btnProxyBalance" title="立即向快代理查询余额与订单剩余提取量">刷新余额</button>
+          <button type="button" class="xs ghost" id="btnProxyReload">刷新状态</button>
+          <button type="button" class="xs primary proxy-set-btn" id="btnProxySettings">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1"/></svg>
+            代理设置
+          </button>
+        </div>
+        <p class="proxy-desc" id="proxyDesc">低峰直连，在飞并发超过直连容量时自动提取短效 IP；到期淘汰后按需补新，失效 IP 立即摘除。</p>
+        <div class="proxy-policy" id="proxyPolicy"></div>
+        <div class="kpis k4" id="proxyStats"></div>
+      </div>
+
+      <div class="box">
+        <header>
+          <h3>活跃代理 IP</h3>
+          <span class="hint">账号按固定分组绑定出口，同组整批换 IP</span>
+          <span class="grow"></span>
+          <span class="note" id="proxyStatusNote">—</span>
+        </header>
+        <div class="tbl-wrap">
+          <table class="acc zebra">
+            <thead><tr>
+              <th class="mark" aria-hidden="true"></th>
+              <th>代理地址</th><th>状态</th><th>剩余有效期</th><th>到期时间</th>
+              <th>请求</th><th>成功</th><th>失败</th><th>风控</th><th>Tokens</th><th>绑定账号</th>
+            </tr></thead>
+            <tbody id="proxyBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="box">
+        <header>
+          <h3>生命周期记录</h3>
+          <span class="hint">提取 / 到期 / 失效 / 风控摘除，均带承接统计</span>
+          <span class="grow"></span>
+          <span class="note" id="proxyLogNote">—</span>
+        </header>
+        <div class="tbl-wrap proxy-ev-wrap">
+          <table class="acc zebra">
+            <thead><tr>
+              <th class="mark" aria-hidden="true"></th>
+              <th>时间</th><th>事件</th><th>代理地址</th><th>存活时长</th>
+              <th>请求</th><th>成功</th><th>失败</th><th>风控</th><th>Tokens</th><th>绑定账号</th>
+            </tr></thead>
+            <tbody id="proxyEventBody"></tbody>
+          </table>
+        </div>
+      </div>
     </section>
 
     <!-- 日志 -->
@@ -1389,7 +1512,7 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
           <label class="fld"><span class="lb">账号名</span><input name="addName" placeholder="例如 main-01"></label>
           <label class="fld"><span class="lb">手机号</span><input name="addLogin" placeholder="登录手机号"></label>
           <label class="fld"><span class="lb">密码</span><input name="addPassword" type="password" autocomplete="new-password"></label>
-          <label class="fld"><span class="lb">代理（可选）</span><input name="addProxy" placeholder="http://127.0.0.1:7890"></label>
+          <label class="fld"><span class="lb">代理（可选）</span><input name="addProxy" placeholder="http://127.0.0.1:7890"><span class="hint">账号级固定出口，填了优先于代理池（账号—IP 分组）；留空走代理池/直连</span></label>
         </div>
         <div class="switch"><span class="lb">保存后立即登录</span><input type="checkbox" name="addLoginNow" checked></div>
         <div class="hint">登录成功后网关自动完成 first-login 签到与额度刷新（与官方客户端行为一致）。</div>
@@ -1499,6 +1622,117 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
       <span class="grow"></span>
       <button id="btnRemarkClose">关闭</button>
       <button class="primary" id="btnRemarkSave">保存</button>
+    </footer>
+  </div>
+</div>
+
+<!-- 代理池设置 -->
+<div class="veil" id="proxySettingsVeil">
+  <div class="dlg proxy-dlg">
+    <header>
+      <div>
+        <h3>代理池设置</h3>
+        <div class="hint">低峰直连，并发超出直连容量才提取 IP；保存后热生效（切换供应商需重启）</div>
+      </div>
+      <span class="grow"></span>
+      <button type="button" class="iconbtn" id="btnProxySettingsClose" aria-label="关闭设置" title="关闭">
+        <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg>
+      </button>
+    </header>
+    <div class="body">
+      <form id="proxyForm" autocomplete="off">
+        <div class="ps-sec">
+          <div class="ps-sec-h"><h4>基本</h4><span class="hint">开关与供应商</span></div>
+          <label class="ps-switch">
+            <span><span class="t">启用短效代理池</span><span class="hint">关闭后全部请求走原生直连，不再提取 IP</span></span>
+            <input type="checkbox" id="proxyEnabledToggle" name="proxy_enabled">
+          </label>
+          <div class="grid2">
+            <label class="fld proxy-provider-fld"><span class="lb">供应商</span>
+              <select name="proxy_provider">
+                <option value="kuaidaili">快代理 · 私密代理（按量付费）</option>
+                <option value="none">无</option>
+              </select>
+              <span class="hint">适配 getdps / checkdpsvalid / getdpsvalidtime / getipbalance</span></label>
+          </div>
+        </div>
+
+        <div class="ps-sec">
+          <div class="ps-sec-h"><h4>快代理凭据</h4><span class="hint">控制台 → API 安全 / 订单管理</span></div>
+          <div class="grid2">
+            <label class="fld"><span class="lb">secret_id</span>
+              <input name="proxy_secret_id" autocomplete="off" placeholder="控制台 → API 安全 → secret_id"></label>
+            <label class="fld"><span class="lb">secret_key</span>
+              <input name="proxy_secret_key" type="password" autocomplete="off" placeholder="用于换取 secret_token"></label>
+            <label class="fld"><span class="lb">代理用户名（可选）</span>
+              <input name="proxy_username" autocomplete="off" placeholder="留空自动从快代理获取鉴权信息"></label>
+            <label class="fld"><span class="lb">代理密码（可选）</span>
+              <input name="proxy_password" type="password" autocomplete="off" placeholder="留空自动从快代理获取鉴权信息"></label>
+          </div>
+          <div class="grid2">
+            <label class="fld"><span class="lb">订单号（可选）</span>
+              <input name="proxy_order_id" autocomplete="off" placeholder="老版 orderid 接口才需要"></label>
+            <label class="fld"><span class="lb">探测地址（可选）</span>
+              <input name="proxy_probe_url" placeholder="https://loomyad.xunfei.cn/api/v1/models">
+              <span class="hint">留空只用官方 checkdpsvalid 验活；填了在官方接口不可用时兜底探测</span></label>
+          </div>
+        </div>
+
+        <div class="ps-sec">
+          <div class="ps-sec-h"><h4>容量与扩容</h4><span class="hint">只按并发判定，不限制 token/分钟</span></div>
+          <div class="grid2">
+            <label class="fld"><span class="lb">直连容量 · 并发上限</span>
+              <input name="proxy_direct_max_concurrency" type="number" min="0" placeholder="10">
+              <span class="hint">在飞并发 ≤ 该值时全部直连，不消耗 IP</span></label>
+            <label class="fld"><span class="lb">单 IP 并发承载</span>
+              <input name="proxy_ip_capacity_concurrency" type="number" min="1" placeholder="18">
+              <span class="hint">按快代理 20 req/s 留余量取 18</span></label>
+            <label class="fld"><span class="lb">最大 IP 数</span>
+              <input name="proxy_max_ips" type="number" min="0" placeholder="8">
+              <span class="hint">同时在线的代理 IP 上限（0 = 不限，受供应商配额约束）</span></label>
+            <label class="fld"><span class="lb">每 IP 绑定账号数</span>
+              <input name="proxy_accounts_per_ip" type="number" min="0" placeholder="40">
+              <span class="hint">账号—IP 固定分组，同组整批换 IP；0 = 纯哈希分配</span></label>
+          </div>
+          <div class="ps-calc">
+            <div class="row">
+              <span>模拟并发</span>
+              <input id="proxySimConc" type="number" min="0" value="40" aria-label="模拟并发数">
+              <span class="arrow">→</span>
+              <span>直连 <b id="calcDirect">10</b></span>
+              <span class="arrow">→</span>
+              <span>超出 <b id="calcOver">30</b></span>
+              <span class="arrow">→</span>
+              <span>需要 <b class="res" id="calcIps">2</b> 个 IP</span>
+            </div>
+            <div class="note" id="proxyCalcNote">—</div>
+          </div>
+        </div>
+
+        <div class="ps-sec">
+          <div class="ps-sec-h"><h4>生命周期与回退</h4><span class="hint">用满 TTL 不提前释放，到期淘汰后按需补新</span></div>
+          <div class="grid2">
+            <label class="fld"><span class="lb">IP TTL（秒）</span>
+              <input name="proxy_ttl_seconds" type="number" min="60" placeholder="7200">
+              <span class="hint" id="proxyTtlHint">7200 秒 = 2 小时</span></label>
+            <label class="fld"><span class="lb">主动验活间隔（秒）</span>
+              <input name="proxy_check_interval_seconds" type="number" min="0" placeholder="60">
+              <span class="hint" id="proxyCheckHint">60 秒主动验活一次；0 = 关闭</span></label>
+            <label class="fld"><span class="lb">代理全失效时</span>
+              <select name="proxy_fallback_direct">
+                <option value="true">回退原生直连（保证请求可用）</option>
+                <option value="false">不回退（返回 503，不暴露本机 IP）</option>
+              </select>
+              <span class="hint">无可用代理 IP 时的兜底策略</span></label>
+          </div>
+        </div>
+      </form>
+    </div>
+    <footer>
+      <span class="note" id="proxyCfgNote">—</span>
+      <span class="grow"></span>
+      <button type="button" id="btnProxyCancel">取消</button>
+      <button type="submit" class="primary" form="proxyForm" id="btnProxySave">保存设置</button>
     </footer>
   </div>
 </div>

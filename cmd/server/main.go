@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/misakano7545/loomy2api-panel/internal/config"
 	"github.com/misakano7545/loomy2api-panel/internal/panel"
 	"github.com/misakano7545/loomy2api-panel/internal/pool"
+	"github.com/misakano7545/loomy2api-panel/internal/proxy"
 	"github.com/misakano7545/loomy2api-panel/internal/server"
 	"github.com/misakano7545/loomy2api-panel/internal/upstream"
 	"github.com/misakano7545/loomy2api-panel/internal/usage"
@@ -82,6 +84,43 @@ func main() {
 
 	akID, akSecret := cfg.AccessKey()
 	accClient := account.NewClient(cfg.AccountBase, cfg.AccountAppID, akID, akSecret, cfg.Proxy)
+	// 登录链路也按账号固定出口：手机号 → auths 里该账号的 Account.Proxy（空 = 全局 proxy/直连）。
+	accClient.SetProxyLookup(func(loginID string) string {
+		for _, a := range p.All() {
+			if a.LoginID != "" && a.LoginID == loginID {
+				return a.Proxy
+			}
+		}
+		return ""
+	})
+
+	// ---- 短效代理池 ----
+	// 供应商为快代理即构造（禁用时后台循环不拉取，路由返回 nil 走直连）；
+	// 这样面板里开关「启用短效代理池」与改凭据都能热生效，不必重启。
+	// 代理路由注入 upstream（聊天/积分/生图等全部上游调用共用）。
+	var proxyPool *proxy.Pool
+	var proxyProvider *proxy.KuaidailiProvider
+	proxyRouter := &proxyAdapter{}
+	if cfg.ProxyPool.Provider == "kuaidaili" {
+		proxyProvider = &proxy.KuaidailiProvider{
+			SecretID: cfg.ProxyPool.SecretID, SecretKey: cfg.ProxyPool.SecretKey, OrderID: cfg.ProxyPool.OrderID,
+			Username: cfg.ProxyPool.Username, Password: cfg.ProxyPool.Password,
+		}
+		proxyPool = proxy.NewPool(panel.ProxyConfigOf(cfg), proxyProvider, proxyStatePath(cfg), proxyLogPath(cfg))
+		proxyPool.SetOnRetire(func(addr string) { up.EvictProxyClient(addr) })
+		proxyRouter.set(proxyPool)
+		up.SetProxyRouter(proxyRouter)
+		// loomy 全链路只传 session 字符串：注入 session→uid 解析 + 账号级手填出口。
+		up.SetAccountResolver(p.UIDForSession)
+		up.SetAccountProxyLookup(func(uid string) string {
+			if a := p.Get(uid); a != nil {
+				return a.Proxy
+			}
+			return ""
+		})
+		defer proxyPool.Close()
+		log.Printf("[proxy] 代理池已构造（enabled=%v, provider=kuaidaili）", cfg.ProxyPool.Enabled)
+	}
 
 	// ---- 台账 ----
 	usagePath := stateSibling(stateFile, "usage.jsonl")
@@ -93,9 +132,16 @@ func main() {
 	h := server.New(cfg, p, up, ledger)
 	server.Version = appVersion
 	server.RegisterConfigSync(h.SyncConfig)
+	// 注意：不能把 typed-nil 的 *proxy.Pool 直接赋给接口字段（接口会非 nil，调用 panic）。
+	if proxyPool != nil {
+		h.SetProxyPool(proxyPool)
+	}
 
 	// ---- 面板 ----
 	pl := panel.New(cfg, p, accClient, up, ledger, h.Models, appVersion)
+	if proxyPool != nil {
+		pl.SetProxyPool(proxyPool, proxyProvider)
+	}
 	// log 包输出镜像进面板日志环：请求表格行（`| #001 |…`）按 chat 频道归类，
 	// 面板「运行日志」因此能看到对话流水而不只是面板自己的动作。
 	log.SetOutput(io.MultiWriter(os.Stderr, pl.LogWriter()))
@@ -314,6 +360,77 @@ func stateSibling(stateFile, name string) string {
 		return name
 	}
 	return filepath.Join(dir, name)
+}
+
+// proxyStatePath / proxyLogPath 代理池状态与生命周期日志（与 state 文件同目录）。
+func proxyStatePath(c *config.Config) string {
+	return stateSibling(c.Resolve(c.StateFile), "proxy.json")
+}
+
+func proxyLogPath(c *config.Config) string {
+	return stateSibling(c.Resolve(c.StateFile), "proxy-events.jsonl")
+}
+
+// proxyAdapter 把 proxy.Pool 适配成 upstream.ProxyRouter。
+type proxyAdapter struct {
+	mu   sync.RWMutex
+	pool *proxy.Pool
+}
+
+func (a *proxyAdapter) set(p *proxy.Pool) {
+	a.mu.Lock()
+	a.pool = p
+	a.mu.Unlock()
+}
+
+func (a *proxyAdapter) get() *proxy.Pool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.pool
+}
+
+func (a *proxyAdapter) PickForAccount(uid string) *upstream.ProxyExit {
+	p := a.get()
+	if p == nil {
+		return nil
+	}
+	ip := p.PickForAccount(uid)
+	if ip == nil {
+		return nil
+	}
+	return &upstream.ProxyExit{Addr: ip.Addr, Username: ip.Username, Password: ip.Password}
+}
+
+func (a *proxyAdapter) FallbackAllowed() bool {
+	p := a.get()
+	if p == nil {
+		return true
+	}
+	return p.FallbackAllowed()
+}
+
+func (a *proxyAdapter) RecordSuccess(addr string, tokens int64) {
+	if p := a.get(); p != nil {
+		p.RecordSuccess(addr, tokens)
+	}
+}
+
+func (a *proxyAdapter) AddTokens(addr string, tokens int64) {
+	if p := a.get(); p != nil {
+		p.AddTokens(addr, tokens)
+	}
+}
+
+func (a *proxyAdapter) RecordFailure(addr string, err error) {
+	if p := a.get(); p != nil {
+		p.RecordFailure(addr, err)
+	}
+}
+
+func (a *proxyAdapter) RecordRisk(addr string) {
+	if p := a.get(); p != nil {
+		p.RecordRisk(addr)
+	}
 }
 
 func normalizeAddr(addr string) string {

@@ -120,6 +120,15 @@ type runtime struct {
 	// 用于「隔了很久再命中不接着上次的退避进度」的衰减判断（见 busyStreakDecay）。
 	busyAt map[string]float64
 
+	// upstreamRateUntil 该账号最近一次**非繁忙类** 429（上游账号级频控 / 无报文 429）
+	// 的墙钟。纯粹用于选号排序：同一批限流窗口里优先挑更久没被 429 打回的号，
+	// 避免请求反复落到刚被拒的那批号上（上游按账号频控时，冷却窗内的号不该被
+	// 「换号重试」立刻再选中）。到期自然失效，不做持久化。
+	upstreamRateUntil float64
+	// busyProbe 繁忙退避到期后的「半开探测」租约（账号×模型 → 到期墙钟）：
+	// 到期瞬间只放 1 个并发去试，避免多个并发请求一起打回已被限流的号。
+	busyProbe map[string]float64
+
 	lastUsed float64
 	inflight int
 	// inflightModel 当前在途请求所用的模型（inflightModel[model] = 计数）。
@@ -164,6 +173,10 @@ type modelCooldown struct {
 	// 用于：兜底借用判断（ModelBusyCooled）、面板/ModelLockView 区分展示、重启恢复。
 	// 旧状态文件没有该键时按 false 处理。
 	Busy bool `json:"busy,omitempty"`
+	// Dur 上一次「账号 × 模型」繁忙退避的时长（秒）：用于判断「隔了很久再命中」时
+	// 是否把连续计数清零（衰减窗口 = max(busyStreakDecay, Dur×2)，否则 30 分钟档
+	// 之后的命中会被 10 分钟的固定衰减窗口误判成新一轮，退避永远升不上去）。
+	Dur float64 `json:"dur,omitempty"`
 }
 
 // absorb 把另一份运行态搬过来（runtime 内含互斥锁，只能逐字段复制）。
@@ -201,6 +214,7 @@ func (r *runtime) absorb(src *runtime) {
 			r.busyAt[k] = v
 		}
 	}
+	r.upstreamRateUntil = src.upstreamRateUntil
 	r.lastUsed = src.lastUsed
 	r.inflight = src.inflight
 	r.lastError = src.lastError
@@ -527,6 +541,153 @@ func (a *Account) CoolHard(until float64, reason string) {
 	a.CoolUntil(until, CoolHard, reason)
 }
 
+// ---------------------------------------------------------------------------
+// 上游繁忙 429（「模型服务当前繁忙」）的「账号 × 模型」级递增退避阶梯。
+//
+// 背景（2026-12-25/26 实测）：繁忙 429 是上游集群的全局拥塞，按账号隔离
+// 单独短暂「退避」而不是「处罚」：同一批号在繁忙波峰里被反复选中 → 反复 429，
+// 既放大上游拥塞，也让请求的尝试全打在已被限流的号上。
+//
+// 规则（与参考项目 xiaohuanxiong2api-panel 的风控阶梯同一思路）：
+//   - 首次命中：短退避（第 1 档），不是 6h 重罚；
+//   - 连续命中（冷却到期后再次被拒，期间没有一次成功）：逐级升档到封顶；
+//   - 同一冷却窗口内重复命中：不升档、不延长；
+//   - 成功一次（同一账号 × 模型）：档位清零，撤销未到期退避；
+//   - 上游明确给了 Retry-After：以它为准（只取更长，不缩）；
+//   - 冷却到期后进入「半开探测」：只放 1 个并发，探针失败即升档并重新退避，
+//     成功则清零。避免到期瞬间多个并发请求一起打回已被限流的号。
+// 只锁「该号 × 该模型」，不罚整号，其它模型照用。
+
+// busyCooldownLadder 上游繁忙 429 的递增退避阶梯（秒），逐级封顶。
+var busyCooldownLadder = []float64{
+	15,    // 第 1 档：15s
+	30,    // 第 2 档：30s
+	60,    // 第 3 档：1min
+	180,   // 第 4 档：3min
+	300,   // 第 5 档：5min
+	600,   // 第 6 档：10min
+	900,   // 第 7 档：15min
+	1800,  // 第 8 档：30min
+	3600,  // 第 9 档：1h
+	10800, // 第 10 档：3h
+	21600, // 第 11 档：6h
+	43200, // 第 12 档：12h
+}
+
+// BusyCooldownSteps 暴露繁忙 429 递增退避阶梯（面板文案 / 测试引用）。
+func BusyCooldownSteps() []float64 {
+	out := make([]float64, len(busyCooldownLadder))
+	copy(out, busyCooldownLadder)
+	return out
+}
+
+// busyCooldownStep 第 streak 档的退避时长（秒）。streak<1 按第 1 档；超过封顶按最高档。
+func busyCooldownStep(streak int) float64 {
+	if streak < 1 {
+		streak = 1
+	}
+	if streak > len(busyCooldownLadder) {
+		streak = len(busyCooldownLadder)
+	}
+	return busyCooldownLadder[streak-1]
+}
+
+// ModelBusyState 返回「账号 × 模型」繁忙退避的当前档位与是否处于退避窗口。
+// 用于面板展示、选号排序与请求层判断是否需要等待/换号。
+func (a *Account) ModelBusyState(model string) (streak int, cooled bool, left float64) {
+	model = modelCoolKey(model)
+	if model == "" {
+		return 0, false, 0
+	}
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	n := nowF()
+	streak = a.rt.busyStreak[model]
+	if item, ok := a.rt.modelCool[model]; ok && item.Busy && item.Until > n {
+		return streak, true, item.Until - n
+	}
+	return streak, false, 0
+}
+
+// BusyProbeBusy 该「账号 × 模型」当前是否有探测租约（有则本次不要再选它）。
+func (a *Account) BusyProbeBusy(model string) bool {
+	model = modelCoolKey(model)
+	if model == "" {
+		return false
+	}
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	until := a.rt.busyProbe[model]
+	return until > nowF()
+}
+
+// BusyProbeLeft 探测租约剩余秒数（无租约返回 0）。
+func (a *Account) BusyProbeLeft(model string) float64 {
+	model = modelCoolKey(model)
+	if model == "" {
+		return 0
+	}
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	if d := a.rt.busyProbe[model] - nowF(); d > 0 {
+		return d
+	}
+	return 0
+}
+
+// AcquireBusyProbe 繁忙退避到期后的「半开探测」租约：同一账号×模型同时只放 1 个。
+// 返回 true 表示可以发起这次尝试；失败会被 CoolModelBusy 升档，成功由
+// ClearModelBusy 清零。探针失败但没来得及释放（如进程崩溃）时按 TTL 过期兜底。
+func (a *Account) AcquireBusyProbe(model string) bool {
+	model = modelCoolKey(model)
+	if model == "" {
+		return true
+	}
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	if a.rt.busyProbe == nil {
+		a.rt.busyProbe = map[string]float64{}
+	}
+	now := nowF()
+	if until := a.rt.busyProbe[model]; until > now {
+		return false
+	}
+	a.rt.busyProbe[model] = now + 30 // 30s 租约，防崩溃后永久占位
+	return true
+}
+
+// ReleaseBusyProbe 释放半开探测租约。
+func (a *Account) ReleaseBusyProbe(model string) {
+	model = modelCoolKey(model)
+	if model == "" {
+		return
+	}
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	delete(a.rt.busyProbe, model)
+}
+
+// NoteUpstreamRate 记录该账号最近一次「非繁忙类」429（账号级频控 / 无报文 429），
+// 仅用于选号排序：同一批限流窗口里优先挑更久没被 429 打回的号。windowSeconds<=0 关闭。
+func (a *Account) NoteUpstreamRate(windowSeconds float64) {
+	if windowSeconds <= 0 {
+		return
+	}
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	a.rt.upstreamRateUntil = nowF() + windowSeconds
+}
+
+// UpstreamRateLeft 该账号距上次「非繁忙类 429」的优先避让窗口还剩多少秒。
+func (a *Account) UpstreamRateLeft() float64 {
+	a.rt.mu.Lock()
+	defer a.rt.mu.Unlock()
+	if d := a.rt.upstreamRateUntil - nowF(); d > 0 {
+		return d
+	}
+	return 0
+}
+
 // ModelCooldownsSnapshot 导出仍在生效的模型级冷却（用于池状态落盘）。
 //
 // 模型回落冷却如果只存内存，每次重启（包括一次部署）都会把「已知这个号对这个
@@ -703,11 +864,13 @@ func (a *Account) CoolModel(model string, seconds float64, reason string) {
 	a.rt.modelCool[model] = item
 }
 
-// CoolModelBusy 上游对该「账号 × 模型」回繁忙 429 时的模型级冷却，返回截止墙钟。
+// CoolModelBusy 上游对该「账号 × 模型」回繁忙 429 时的模型级退避，返回截止墙钟。
 //
-// 退避：base × 2^(busyStreak-1)，封顶 max。
-//   - 冷却已过期（新一轮忙）：busyStreak++ 后重新起算；
-//   - 仍在冷却中再次命中（并发/同批重试撞到同一忙碌窗口）：不加连续次数、不延长；
+// 退避按递增阶梯 busyCooldownLadder 取值（15s→30s→1m→3m→5m→10m→15m→30m→1h→3h→6h→12h），
+// 逐级封顶；baseSeconds/maxSeconds 仅作测试/微调旋钮（0 值走内置阶梯）：
+//   - 冷却已过期（新一轮忙）：busyStreak++ 后取下一档；
+//   - 仍在冷却中再次命中（并发/同批重试撞到同一窗口）：不升档、不延长；
+//   - 隔了超过衰减窗口（固定 10 分钟 与 上次退避×2 取大）再命中：连续计数从头算；
 //   - 只做「账号 × 模型」级，不罚整号 —— 这个模型忙，别的模型照用。
 //
 // 与 CoolModel（模型限流/回落）不同，这里用 busyStreak 而不是 softStreak，
@@ -716,12 +879,6 @@ func (a *Account) CoolModelBusy(model string, baseSeconds, maxSeconds float64, r
 	model = modelCoolKey(model)
 	if model == "" {
 		return 0
-	}
-	if baseSeconds < 1 {
-		baseSeconds = 1
-	}
-	if maxSeconds < baseSeconds {
-		maxSeconds = baseSeconds
 	}
 	n := nowF()
 	a.rt.mu.Lock()
@@ -733,15 +890,25 @@ func (a *Account) CoolModelBusy(model string, baseSeconds, maxSeconds float64, r
 		a.rt.busyStreak = map[string]int{}
 	}
 	item := a.rt.modelCool[model]
+	// 本次命中意味着「在途那次探测」已得出结论（429），探测租约随之释放；
+	// 否则租约（30s TTL）会在这个已冷却的号上残留，干扰恢复等待的推算。
+	delete(a.rt.busyProbe, model)
 	if item.Until > n {
 		// 冷却窗口内的重复命中：同一波繁忙的余波，不叠加退避、不延长。
 		return item.Until
 	}
-	// 隔了很久（busyStreakDecay 秒）再命中：不接着上次的退避进度，连续计数从头算。
-	// （否则一天里零星撞几次 429 会把退避积累到 60s 上限，平白冻号一分钟。）
+	// 隔了很久再命中：不接着上次的退避进度，连续计数从头算。
+	// 衰减窗口 = max(固定窗口, 上次退避时长×2)——阶梯高档（30m/1h/3h…）之后的命中
+	// 必须能接着升档，不能被固定的 10 分钟窗口误判成新一轮。
 	if a.rt.busyAt != nil {
-		if t := a.rt.busyAt[model]; t > 0 && n-t > busyStreakDecay {
-			a.rt.busyStreak[model] = 0
+		if t := a.rt.busyAt[model]; t > 0 {
+			decay := busyStreakDecay
+			if prev := item.Dur * 2; prev > decay {
+				decay = prev
+			}
+			if n-t > decay {
+				a.rt.busyStreak[model] = 0
+			}
 		}
 	}
 	if a.rt.busyAt == nil {
@@ -749,15 +916,18 @@ func (a *Account) CoolModelBusy(model string, baseSeconds, maxSeconds float64, r
 	}
 	a.rt.busyAt[model] = n
 	a.rt.busyStreak[model]++
-	shift := a.rt.busyStreak[model] - 1
-	if shift > 6 {
-		shift = 6
+	d := busyCooldownStep(a.rt.busyStreak[model])
+	// baseSeconds > 0：把阶梯整体缩到 baseSeconds 为首档（测试用，保持「短退避」可控）；
+	// maxSeconds > 0：把阶梯整体封顶到 maxSeconds（测试用）。
+	if baseSeconds > 0 {
+		// 按首档比例缩放：d = baseSeconds × (阶梯档位 / 首档)。
+		d = baseSeconds * (d / busyCooldownLadder[0])
 	}
-	d := baseSeconds * float64(int64(1)<<uint(shift))
-	if d > maxSeconds {
+	if maxSeconds > 0 && d > maxSeconds {
 		d = maxSeconds
 	}
 	item.Until = n + d
+	item.Dur = d
 	item.Busy = true
 	if reason != "" {
 		item.Reason = reason
@@ -765,6 +935,44 @@ func (a *Account) CoolModelBusy(model string, baseSeconds, maxSeconds float64, r
 	item.Hits++
 	a.rt.modelCool[model] = item
 	return item.Until
+}
+
+// CoolModelBusyRetryAfter 同 CoolModelBusy，但上游给了 Retry-After（秒）时以它为准
+// （只取更长：阶梯给的退避不会被缩短）。同一窗口内重复命中同样不升档，只把截止
+// 时刻推到 Retry-After（如果更长）。
+func (a *Account) CoolModelBusyRetryAfter(model string, baseSeconds, maxSeconds, retryAfterSeconds float64, reason string) float64 {
+	if retryAfterSeconds <= 0 {
+		return a.CoolModelBusy(model, baseSeconds, maxSeconds, reason)
+	}
+	model = modelCoolKey(model)
+	if model == "" {
+		return 0
+	}
+	n := nowF()
+	a.rt.mu.Lock()
+	item := a.rt.modelCool[model]
+	if item.Busy && item.Until > n {
+		delete(a.rt.busyProbe, model)
+		if until := n + retryAfterSeconds; until > item.Until {
+			item.Until = until
+			item.Dur = retryAfterSeconds
+			a.rt.modelCool[model] = item
+		}
+		until := item.Until
+		a.rt.mu.Unlock()
+		return until
+	}
+	a.rt.mu.Unlock()
+	until := a.CoolModelBusy(model, baseSeconds, maxSeconds, reason)
+	a.rt.mu.Lock()
+	if item, ok := a.rt.modelCool[model]; ok && n+retryAfterSeconds > item.Until {
+		item.Until = n + retryAfterSeconds
+		item.Dur = retryAfterSeconds
+		a.rt.modelCool[model] = item
+		until = item.Until
+	}
+	a.rt.mu.Unlock()
+	return until
 }
 
 // BusyStreakSnapshot 导出仍有效的连续繁忙计数（用于池状态落盘；重启不丢退避进度）。
@@ -837,6 +1045,7 @@ func (a *Account) ClearModelBusy(model string) {
 	if item, ok := a.rt.modelCool[model]; ok && item.Busy {
 		delete(a.rt.modelCool, model)
 	}
+	delete(a.rt.busyProbe, model)
 }
 
 // NoteError 记一次「账号自身」的失败，达阈值则熔断（逐次加倍，封顶 cap）。

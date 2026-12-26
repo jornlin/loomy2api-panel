@@ -8,7 +8,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/misakano7545/loomy2api-panel/internal/account"
 )
@@ -134,6 +136,33 @@ func rid(h http.Header) string {
 		}
 	}
 	return ""
+}
+
+// retryAfterOf 解析上游 Retry-After（秒数或 HTTP 日期），失败返回 0。
+// 上游繁忙 429 目前不带该头，但其它网关/新版本可能带：带了就尊重它。
+func retryAfterOf(h http.Header) float64 {
+	if h == nil {
+		return 0
+	}
+	v := strings.TrimSpace(h.Get("Retry-After"))
+	if v == "" {
+		return 0
+	}
+	if n, err := strconv.ParseFloat(v, 64); err == nil && n > 0 {
+		if n > 3600 {
+			n = 3600
+		}
+		return n
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		if d := time.Until(t).Seconds(); d > 0 {
+			if d > 3600 {
+				d = 3600
+			}
+			return d
+		}
+	}
+	return 0
 }
 
 func cloneMap(m map[string]any) map[string]any {

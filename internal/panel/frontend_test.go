@@ -180,3 +180,26 @@ func TestInviteSortKeysResolve(t *testing.T) {
 		}
 	}
 }
+
+// TestProxyViewSelectorsResolve 代理池视图里的元素选择器全部能对上 HTML。
+// 代理池 JS 用 $('proxyXxx') 这种无 # 的调用风格（与 app.js 既有风格一致），上面的
+// TestSelectorsResolve 只扫 $('#id') 覆盖不到，这里单独对账一次。
+func TestProxyViewSelectorsResolve(t *testing.T) {
+	html := string(indexHTML)
+	defined := map[string]bool{}
+	for _, m := range reIDDef.FindAllStringSubmatch(html, -1) {
+		defined[m[1]] = true
+	}
+	src := string(appJS)
+	idx := strings.Index(src, "/* ── 代理池")
+	if idx < 0 {
+		t.Fatal("app.js 里找不到代理池代码段")
+	}
+	seg := src[idx:]
+	re := regexp.MustCompile(`\$\('([A-Za-z0-9_-]+)'\)`)
+	for _, m := range re.FindAllStringSubmatch(seg, -1) {
+		if !defined[m[1]] {
+			t.Errorf("代理池 JS 引用了 $('%s')，但 index.html 里没有这个 id", m[1])
+		}
+	}
+}

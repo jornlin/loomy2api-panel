@@ -10,7 +10,8 @@ import (
 // TestDeprecatedKeysStripped 失效键既不被读取，也不会在保存时写回文件。
 func TestDeprecatedKeysStripped(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
-	old := `{"identity_mode":"client","sessions_from_client":false,"log_client_info":false,"listen":":17890"}`
+	old := `{"identity_mode":"client","sessions_from_client":false,"log_client_info":false,` +
+		`"log_dir":"./logs","busy_cooldown_seconds":5,"model_busy_cooldown_seconds":30,"model_busy_cooldown_max_seconds":60,"listen":":17890"}`
 	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -22,7 +23,7 @@ func TestDeprecatedKeysStripped(t *testing.T) {
 		t.Fatalf("失效键不应被读取：%q %v %v", cfg.IdentityMode, cfg.SessionsFromClient, cfg.SendClientInfo)
 	}
 	// 面板整表回传时旧键可能还在 patch 里：保存后必须从文件消失。
-	if _, err := cfg.Save(map[string]any{"identity_mode": "client", "log_requests": true}); err != nil {
+	if _, err := cfg.Save(map[string]any{"identity_mode": "client", "log_requests": true, "log_dir": "./x", "busy_cooldown_seconds": 3}); err != nil {
 		t.Fatal(err)
 	}
 	raw, _ := os.ReadFile(path)

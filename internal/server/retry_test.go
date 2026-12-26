@@ -24,7 +24,6 @@ func newRetryHandler(t *testing.T, n int, upURL string, mutate func(*config.Conf
 	cfg.MaxRetries = 1
 	cfg.BusyRetries = 3
 	cfg.BusyRetryDelayMS = 0 // 测试里不等待
-	cfg.BusyCooldownSeconds = 3
 	cfg.LogRequests = false
 	if mutate != nil {
 		mutate(cfg)
@@ -36,8 +35,8 @@ func newRetryHandler(t *testing.T, n int, upURL string, mutate func(*config.Conf
 		SoftRateBase: 600, SoftRateMax: 7200, NotFoundCool: 60, CooldownFallback: 300,
 		BreakerThreshold: 5, BreakerBase: 60, BreakerMax: 1800,
 		StickyTTL: 0, StickyMaxEntries: 100,
-		BusyCool:      float64(cfg.BusyCooldownSeconds),
-		ModelBusyCool: float64(cfg.ModelBusyCooldownSeconds), ModelBusyCoolMax: float64(cfg.ModelBusyCooldownMaxSeconds),
+		BusyLadder:           cfg.BusyLadder,
+		BusyRateAvoid:        60,
 		ModelUnavailableCool: 90,
 	})
 	expire := time.Now().Add(7 * 24 * time.Hour).Unix()
@@ -196,8 +195,8 @@ func TestRetryStopsWhenClientGone(t *testing.T) {
 	h.Routes().ServeHTTP(w, req)
 
 	// 允许首次请求 + 取消后至多一次立即失败，不应跑满 5 个号。
-	if len(fs.seen) > 3 {
-		t.Errorf("客户端断开后仍调用了 %d 次上游，期望 ≤3", len(fs.seen))
+	if n := fs.seenLen(); n > 3 {
+		t.Errorf("客户端断开后仍调用了 %d 次上游，期望 ≤3", n)
 	}
 }
 

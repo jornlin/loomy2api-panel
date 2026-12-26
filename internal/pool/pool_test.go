@@ -209,15 +209,43 @@ func TestStickyBindsNextAcquire(t *testing.T) {
 	}
 }
 
-// TestStickyUnbindOnFailure 失败后解绑，下次重新分配。
+// TestStickyUnbindOnFailure 账号自身失败（如账号级限流）后解绑，下次重新分配。
+// 上游全局 5xx / 繁忙 429 不罚账号、不解绑（见 TestReportFailureServerLeavesAccountUntouched）。
 func TestStickyUnbindOnFailure(t *testing.T) {
 	p := New("")
 	p.Add(newTestAccount("a", 500, true))
 	key := "c-conv-2"
 	p.Sticky().Bind(key, "a")
-	p.ReportFailure(p.Get("a"), 500, "boom", key, "m")
+	p.ReportFailure(p.Get("a"), 429, `{"error":{"message":"too many requests"}}`, key, "m")
 	if got := p.Sticky().Get(key); got != "" {
-		t.Errorf("失败后应解绑，仍绑到 %q", got)
+		t.Errorf("账号级失败后应解绑，仍绑到 %q", got)
+	}
+}
+
+// TestReportFailureServerLeavesAccountUntouched 上游 5xx（502 等）是全局故障：
+// 不惩罚账号（不计 Failures、不解绑粘性、不熔断、不冷却），只记 last_error。
+func TestReportFailureServerLeavesAccountUntouched(t *testing.T) {
+	p := New("")
+	defer p.Close()
+	p.SetOptions(Options{BreakerThreshold: 2, BreakerBase: 60, BreakerMax: 600, StickyTTL: 1800, StickyMaxEntries: 100, BusyLadder: true})
+	a := newTestAccount("a", 1000, true)
+	p.Add(a)
+	p.Sticky().Bind("sess", "a")
+
+	for i := 0; i < 5; i++ {
+		p.ReportFailure(a, 502, "<html><head><title>502 Bad Gateway</title></head></html>", "sess", "m")
+	}
+	if a.Failures != 0 {
+		t.Errorf("上游 5xx 不应计入账号失败数，实际 %d", a.Failures)
+	}
+	if got := p.Sticky().Get("sess"); got != "a" {
+		t.Errorf("上游 5xx 不应解绑会话粘性，实际 %q", got)
+	}
+	if a.InBreaker() || !a.Healthy() {
+		t.Error("上游 5xx 不应熔断/冷却账号")
+	}
+	if a.LastError() == "" {
+		t.Error("应记录 last_error 供面板展示")
 	}
 }
 
@@ -796,23 +824,6 @@ func TestClassifyModelUnavailable(t *testing.T) {
 	}
 	if !BusyFault(FaultModelUnavailable) {
 		t.Error("模型暂不可用应该允许换号重试")
-	}
-}
-
-// TestUpstreamBusyShortCooldown 上游繁忙只做极短冷却，不冻 600s。
-func TestUpstreamBusyShortCooldown(t *testing.T) {
-	p := New("")
-	p.SetOptions(Options{BusyCool: 3, SoftRateBase: 600, SoftRateMax: 7200, CooldownFallback: 300, BreakerThreshold: 5, BreakerBase: 60, BreakerMax: 1800})
-	a := newTestAccount("a", 1000, true)
-	p.Add(a)
-	body := `{"error":{"message":"模型服务当前繁忙，请稍候","type":"rate_limit_error","code":429}}`
-	p.ReportFailure(a, 429, body, "", "m")
-	left := p.cooldownLeft(a)
-	if left > 10 {
-		t.Errorf("上游繁忙冷却 %v 秒，期望 ≤10（旧实现 600s 会冻干号池）", left)
-	}
-	if a.InBreaker() {
-		t.Error("上游繁忙不应累计熔断")
 	}
 }
 
