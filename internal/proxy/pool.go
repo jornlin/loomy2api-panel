@@ -60,6 +60,10 @@ type Pool struct {
 	// retireMu 只保护回调指针本身；回调在 p.mu 之外执行，回调里可以安全访问 Pool。
 	retireMu sync.RWMutex
 	onRetire func(addr string)
+
+	// pickSeq Acquire 的轮询起点（持 p.mu 自增）：最少占用者平手时按轮询顺序选，
+	// 避免串行请求永远落在同一个（可能已坏的）IP 上。
+	pickSeq uint64
 }
 
 // SetOnRetire 注册出口摘除回调（应在 NewPool 后、开始服务前调用）。
@@ -568,8 +572,8 @@ func (p *Pool) FallbackAllowed() bool {
 //
 // 返回 nil = 直连（代理未启用 / 无活跃 IP / 槽位已满回退直连）。
 // 返回 IP 时必须调用 release（幂等）归还槽位。
-// 选槽策略：在所有 active 且 InFlight < Capacity 的 IP 里选 InFlight 最小者
-// （平手按 addr 字典序）——最少占用优先，负载均衡；不按账号固定绑定。
+// 选槽策略：在所有 active 且 InFlight < Capacity 的 IP 里选 InFlight 最小者；
+// 平手按轮询起点（pickSeq）依次选，避免串行请求永远落到同一个 IP。
 func (p *Pool) Acquire(uid string) (*ProxyIP, func()) {
 	noop := func() {}
 	cfg := p.Config()
@@ -583,16 +587,21 @@ func (p *Pool) Acquire(uid string) (*ProxyIP, func()) {
 	p.mu.Lock()
 	now := p.now()
 	var chosen *ProxyIP
-	for _, ip := range p.ips {
-		if ip.State != "active" || !now.Before(ip.ExpiresAt) {
-			continue
-		}
-		if ip.InFlight >= capPer {
-			continue
-		}
-		if chosen == nil || ip.InFlight < chosen.InFlight ||
-			(ip.InFlight == chosen.InFlight && ip.Addr < chosen.Addr) {
-			chosen = ip
+	n := len(p.ips)
+	if n > 0 {
+		start := int(p.pickSeq % uint64(n))
+		p.pickSeq++
+		for i := 0; i < n; i++ {
+			ip := p.ips[(start+i)%n]
+			if ip.State != "active" || !now.Before(ip.ExpiresAt) {
+				continue
+			}
+			if ip.InFlight >= capPer {
+				continue
+			}
+			if chosen == nil || ip.InFlight < chosen.InFlight {
+				chosen = ip
+			}
 		}
 	}
 	if chosen == nil {
