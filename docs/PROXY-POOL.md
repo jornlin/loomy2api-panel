@@ -26,7 +26,7 @@ config.proxy_pool ──▶ cmd/server（构造 provider + proxy.Pool + proxyAda
 ## 运行逻辑
 
 - **并发槽位池**：`Acquire(uid)` 在 active 且 `InFlight < Capacity` 的 IP 里选 `InFlight` 最小者（平手按轮询起点 `pickSeq` 依次选），`InFlight++` 并返回 `(ip, release)`；`release` 幂等（`sync.Once`），请求结束（流式在 body `Close`）归还槽位。**不按账号固定绑定**。
-- **优先走 IP（有 IP 有空位一定走 IP）**：`neededIPs = ceil(inflight / ip_capacity_concurrency)`（有在飞请求时至少 1 个），受 `max_ips` 封顶；不再有「低峰直连」阶段——有请求即按并发取 IP，有活跃 IP 且有空闲槽位时 `Acquire` 必返回 IP。`inflight` 由 `withAuth` 只对网关端点（chat/responses/messages/embeddings/images/search）计数；token 只做面板统计，不作判据。
+- **优先走 IP（有 IP 有空位一定走 IP）**：`neededIPs = ceil(inflight / ip_capacity_concurrency)`（有在飞请求时至少 1 个），受 `max_ips` 封顶；有请求即按并发取 IP，有活跃 IP 且有空闲槽位时 `Acquire` 必返回 IP。`inflight` 由 `withAuth` 只对网关端点（chat/responses/messages/embeddings/images/search）计数；token 只做面板统计，不作判据。
 - **热路径扩容**：`BeginRequest`（只要有在飞请求）、`Acquire` 无空闲槽位时，异步 `ensureCapacity`（1s 节流 + `ensureMu` 串行，防供应商限频）；后台每 10s tick 兜底。
 - **到期以实测为准（先验活再决定）**：`ExpiresAt` 优先用快代理 `getdpsvalidtime` 返回的剩余秒数（`now + 剩余秒`），拿不到时才用 `ttl_seconds` 兜底。到期 `reapExpired` 不直接摘除，先调 `Provider.CheckAlive`（不支持时 `probe_url` 本地探测）：
   - 实测仍可用 → 用 `getdpsvalidtime` 刷新 `ExpiresAt`（拿不到剩余时间则顺延 60s 再确认），继续使用；
@@ -36,7 +36,7 @@ config.proxy_pool ──▶ cmd/server（构造 provider + proxy.Pool + proxyAda
 - **主动验活（自测）**：每 `check_interval_seconds` 调 `Provider.CheckAlive`（接口失败跳过本轮，不整池误摘；供应商确认失效 → `invalid`）；Provider 不支持时走 `probe_url` 本地探测。每次验活更新 `last_check_at` / `last_check_ok`（面板「自测」列）；也可通过面板「立即自测」/ 每行「自测」按钮调 `CheckNow(addr)` 立刻执行。
 - **失败/风控只统计不摘除**：`RecordFailure`/`RecordRisk` 只累加计数；**IP 在 TTL 生命周期内始终可用**。退出只有三种：TTL 到期（`expired`）、供应商验活确认失效（`invalid`）、人工释放（`released`）。
 - **人工释放仅限确实不可用的 IP**：`ReleaseIP(addr)`/`ReleaseAll()` 只接受 `invalid` / `expired` 状态；活跃且健康的 IP 在生命周期内始终可用，不允许释放（接口返回 409）。`RecordFailure` 记 `last_error`（面板展示），`RecordSuccess` 或验活通过即清空。
-- **持久化**：`proxy.json`（活跃 IP + 统计 + 代理鉴权 `username/password`（重启后仍可用；面板 Snapshot 不回显）；重启后 `InFlight` 清零；旧 `suspicious` 状态加载为 `active`；旧文件缺鉴权时从 Provider 补齐）、`proxy-events.jsonl`（`acquire/expire/invalid/release` 事件，保留最近 64 条历史）。
+- **持久化**：`proxy.json`（活跃 IP + 统计 + 代理鉴权 `username/password`（重启后仍可用；面板 Snapshot 不回显）；重启后 `InFlight` 清零；旧 `suspicious` 状态加载为 `active`；缺鉴权时从 Provider 补齐）、`proxy-events.jsonl`（`acquire/expire/invalid/release` 事件，保留最近 64 条历史）。
 - **状态**：无可用 IP/槽位时是否回退直连由 `FallbackAllowed` 决定：`enabled=false` 始终允许；`fallback_direct=false` 不允许；`fallback_direct=true` 时仅当直连并发（`inflight - 已占 IP 槽位`）< `direct_max_concurrency` 才允许（`0` = 不直连）——避免过多本地 IP 并发暴露触发风控。不允许时返回 `ErrNoProxyExit`：server 返回 503、不罚账号、不换号重试。
 
 ## 记账口径（loomy 版）
@@ -55,7 +55,7 @@ config.proxy_pool ──▶ cmd/server（构造 provider + proxy.Pool + proxyAda
 
 ## 配置（`config.json` → `proxy_pool`）
 
-键名用 `proxy_pool`（不是源仓库的 `proxy`），避免与旧字符串字段 `proxy` 冲突。默认 `enabled=false`，关闭时行为与直连完全一致。
+键名用 `proxy_pool`（不是 `proxy`，后者是全局出口代理字符串），避免与旧字段冲突。默认 `enabled=false`，关闭时行为与直连完全一致。
 每个字段亦可用环境变量覆盖：`LOOMY_PROXY_POOL_ENABLED` / `_PROVIDER` / `_SECRET_ID` / `_SECRET_KEY` / `_USERNAME` / `_PASSWORD` / `_MAX_IPS` / `_DIRECT_MAX` / `_IP_CAPACITY` / `_TTL_SECONDS` / `_FALLBACK_DIRECT`。
 
 | 键 | 默认 | 说明 |

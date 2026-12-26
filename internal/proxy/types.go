@@ -88,14 +88,16 @@ type Config struct {
 	IPCapacityConcurrency int `json:"ip_capacity_concurrency"`
 	// MaxIPs 同时在线的最大 IP 数（0 = 不限制，但供应商配额兜底）。
 	MaxIPs int `json:"max_ips"`
-	// TTLSeconds 单个 IP 预期寿命（未拿到真实到期时间的兜底）；到期后淘汰，按需再取新 IP。
+	// TTLSeconds 单个 IP 预期寿命兜底（真实剩余有效期以供应商 getdpsvalidtime 为准）；
+	// 到期先实际验活确认：仍可用则刷新有效期继续用，不可用才标 expired。
 	TTLSeconds int `json:"ttl_seconds"`
 	// CheckIntervalSeconds 主动验活间隔（0 = 关闭主动验活）。
 	CheckIntervalSeconds int `json:"check_interval_seconds"`
 	// ProbeURL 本地验活探测地址（供应商无验活接口时兜底）；空 = 不探测。
 	ProbeURL string `json:"probe_url"`
-	// FallbackDirect 无可用槽位（或代理未启用）时是否回退原生直连。
-	// true（默认）= 保证请求可用；false = 宁可返回 503 也不走本机出口。
+	// FallbackDirect 无可用 IP/槽位（或代理未启用）时是否回退原生直连。
+	// true（默认）= 直连并发 < DirectMaxConcurrency 时允许兜底；false = 返回 503。
+	// 代理未启用（Enabled=false）时始终允许直连，与 FallbackAllowed 一致。
 	FallbackDirect bool `json:"fallback_direct"`
 }
 

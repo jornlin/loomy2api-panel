@@ -78,7 +78,9 @@ Loomy2API 是一个自托管的 **反向代理网关**，把讯飞 Loomy（`loom
 > ⚠️ 本项目是**非官方**网关，仅限本人授权账号、本机 / 私有环境自用。
 > 使用者需自行遵守上游服务条款。详见[安全与合规](#安全与合规)。
 
-协议细节见 **[docs/PROTOCOL.md](docs/PROTOCOL.md)**。
+协议细节见 **[docs/PROTOCOL.md](docs/PROTOCOL.md)**；代理池见 **[docs/PROXY-POOL.md](docs/PROXY-POOL.md)**；
+429 / 风控研究与降速策略见 **[docs/LOOMY-RISK-ANALYSIS.md](docs/LOOMY-RISK-ANALYSIS.md)**；
+2.0 客户端迁移记录见 **[docs/CLIENT-2.0-MIGRATION.md](docs/CLIENT-2.0-MIGRATION.md)** 与 **[docs/CLIENT-2.0-CHECKLIST.md](docs/CLIENT-2.0-CHECKLIST.md)**。
 
 ## 核心能力
 
@@ -244,7 +246,7 @@ curl http://127.0.0.1:17890/v1/responses \
 | `busy_retry_budget_ms` | `20000` | 上游类错误重试的总时间预算（毫秒，从请求进入起算，超时不再继续重试；0 = 不限制）；避免错峰排队 + 多次重试拖进调用方 60s 超时 |
 | `pool_busy_throttle` | `true` | 全池级上游繁忙动态降速闸：按模型滑动窗口统计「上游不健康」占比（429 繁忙 + 5xx/传输故障 ÷ 429+5xx+200 成功；模型回落、客户端取消、业务 400 不计入分母），偏高时自动降档并发（健康态不限并发；超过低阈值降到 4，超过高阈值降到 1 + 平滑放行），避免繁忙波峰里 247 个号并发补打放大拥塞 |
 | `pool_busy_throttle_window_seconds` | `60` | 降速闸统计窗口（秒） |
-| `pool_busy_throttle_min_samples` | `12` | 窗口内最少样本数：不足时样本里只要出现过 429/上游故障就按最低速（繁忙波峰往往每 60s 只有十几次尝试，旧逻辑会一直放满速） |
+| `pool_busy_throttle_min_samples` | `12` | 窗口内最少样本数：不足时样本里只要出现过 429/上游故障就按最低速（繁忙波峰往往每 60s 只有十几次尝试） |
 | `pool_busy_throttle_low_ratio` / `high_ratio` | `0.25` / `0.60` | 上游不健康占比达到低阈值降半速、达到高阈值降最低速 |
 | `pool_busy_throttle_max_concurrent` | `8` | 降档基准并发（半速上限 = 该值/2 = 4；0 = 关闭降速闸，健康态不限并发） |
 | `pool_busy_throttle_min_concurrent` | `1` | 单模型最低并发上限 |
@@ -280,7 +282,7 @@ cmd/server/           入口：配置 → 账号池 → 上游客户端 → 网�
 internal/
   account/            账号服务客户端：HMAC-SHA1 签名、RSA 加密、登录
   upstream/           模型网关客户端（含必需头与 camelCase 坑；proxy.go 按账号选出口）
-  proxy/              短效代理 IP 池：按需弹性扩容 / 并发槽位池 / 快代理适配
+  proxy/              短效代理 IP 池：优先走 IP / 并发槽位池 / 到期验活 / 快代理适配
   pool/               账号池：选号 / 冷却 / 熔断 / 粘性 / 在途 / 持久化
   bridge/             Anthropic ↔ OpenAI、Responses ↔ OpenAI 翻译（图片保真见 chatcontent.go）
   server/             HTTP 网关：入站解析、换号重试、SSE 转发/聚合

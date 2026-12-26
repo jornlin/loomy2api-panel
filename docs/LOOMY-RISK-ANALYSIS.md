@@ -177,7 +177,7 @@
 | 重试风暴 | `busy_retries=12` + `busyGate` 同模型错峰 + 递增退避阶梯（`busy_ladder`，15s→…→12h）+ 半开探测；全池退避时请求等待最早恢复 | 保持；业务低峰（夜间）可更积极，白天峰值用 `busy_retry_budget_ms=20s` 兜底；同一请求内已打过的号会被排除（`tried`） |
 | 账号失败污染 | 已改为 provider 全局繁忙/上游 5xx 不计账号（不罚号、不熔断、不解绑粘性） | 保持 |
 | 429 客户端退避 | 已补 `Retry-After: 2` | 注意 Claude Code 等 SDK 对 429 有自带退避；真正兜底还是网关端 |
-| **流量削峰** | 已做「全池级 busy 降速闸」（`poolgate.go`：按模型 60s 窗口统计不健康占比（429+5xx/传输 ÷ 429+5xx+200），偏高半速、很高最低速+平滑放行） | 已落地；按 `/metrics` 的 `loomy2api_pool_busy_ratio` 观察后调阈值 |
+| **流量削峰** | 已做「全池级 busy 降速闸」（`poolgate.go`：按模型 60s 窗口统计不健康占比（429+5xx/传输 ÷ 429+5xx+200），偏高半速、很高最低速+平滑放行；窗口样本不足 `min_samples` 时只要出现 429/上游故障即按最低速） | 已落地；按 `/metrics` 的 `loomy2api_pool_busy_ratio` 观察后调阈值 |
 | **重试时间窗与客户端超时** | `timeout_seconds=3600` 但客户端常见 60s 超时，重试+排队可能超过 60s | 已加 `busy_retry_budget_ms=20s`；可统计「429 期间客户端 499 比例」再决定是否收紧重试 |
 | 积分/额度查询频率 | 本网关 `quota_refresh_minutes=30`（247 号 × 2 次/30min ≈ 12 次/分钟）健康 | 不要再缩短；`daily-check-in` 每日一次；避免面板打开时全量刷新 |
 
@@ -228,7 +228,7 @@
 | P0 | 上游繁忙 429「账号×模型」级**递增退避阶梯**（`busy_ladder`，默认开）：15s→30s→1m→3m→5m→10m→15m→30m→1h→3h→6h→12h，成功清零；到期半开探测（同号同模型只放 1 并发）；全池退避时请求等待最早恢复（`NextBusyRecovery`） | ✅ 已完成 | 低 |
 | P1 | 全池级 busy 动态降速闸（`poolgate.go`：按模型 60s 窗口统计「上游不健康」占比 = 429 繁忙 + 5xx/传输故障 ÷ (429+5xx+200成功)，skip 样本不计入；健康不限并发；偏高半速；很高最低速 + 平滑放行；`/metrics` 暴露 `loomy2api_pool_busy_ratio` 等；面板保存配置热同步） | ✅ 已完成 | 低 |
 | P1 | 配置对齐原生：`X-Loomy-Client` 默认 2.0.2；新增 `legacy_headers`（默认 false，不再发 `token` / `loomy-version`）；`headerExtras` 默认补 `X-Loomy-Request-Purpose: chat.message`、`ChatId`/`MsgId`/`TurnId`；不发送本机真实 device-id | ✅ 已完成 | 低（可回滚） |
-| P2 | 出口 IP 分散：短效代理池（`proxy_pool`，并发槽位池 + 账号级 `Account.Proxy` + 全局 `proxy` 兜底，见 `docs/PROXY-POOL.md`） | ✅ 已完成（默认关闭，`enabled=false`） | 中（代理质量） |
+| P2 | 出口 IP 分散：短效代理池（`proxy_pool`，并发槽位池 + 账号级 `Account.Proxy` + 全局 `proxy` 兜底，见 `docs/PROXY-POOL.md`） | ✅ 已完成（默认 `enabled=false`，开启后优先走 IP、无 IP 时受限直连） | 中（代理质量） |
 | P2 | 额度查询降频（默认保持 30 分钟，可调到 60）；发现 401/100002/模型降级自动停号 | 待按部署环境配置 | 中 |
 | P3 | 关于「官方客户端本地桥接」只做研究，不建议上线 | — | 高 |
 

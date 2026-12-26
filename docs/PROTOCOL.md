@@ -32,9 +32,9 @@
 
 ```
 Authorization: Bearer <session>
-token: <session>                      # 双写，上游两种拼写都接受
+token: <session>                      # 双写，上游两种拼写都接受（0.9 端点必带；2.0 端点默认不发）
 traceparent: 00-<32 hex>-<16 hex>-01  # 必需；缺失会让上游挂死到超时
-loomy-version: 2.0.0                  # 仅做存在性检查；2.0.0 客户端已不发此头
+loomy-version: 2.0.0                  # 仅做存在性检查；2.0.0 客户端已不发此头（legacy_headers=true 才发）
 Content-Type: application/json
 ```
 
@@ -57,7 +57,7 @@ Content-Type: application/json
 
 | 头 | 客户端行为 | 本项目默认 | 配置项 |
 |---|---|---|---|
-| `X-Loomy-Client` | 每个核心请求都带 `loomy-desktop/<版本>` | `loomy-desktop/2.0.0` | `x_loomy_client` / `LOOMY_CLIENT_IDENTITY` |
+| `X-Loomy-Client` | 每个核心请求都带 `loomy-desktop/<版本>` | `loomy-desktop/2.0.2`（对齐当前桌面端） | `x_loomy_client` / `LOOMY_CLIENT_IDENTITY` |
 | `X-Loomy-Kernel` | 仅官方模型代理带，值形如 `pi/1.4.0` | 空（不发） | `x_loomy_kernel` / `LOOMY_KERNEL_IDENTITY` |
 | `X-Loomy-Device-ID` | 绑定设备时带，`^[A-Za-z0-9][A-Za-z0-9._~-]{0,63}$` | 空（不发） | `x_loomy_device_id` / `LOOMY_DEVICE_IDENTITY` |
 | `X-Loomy-Device-Token` `X-Loomy-Risk-Authorized` | 设备证据缓存命中时随执行请求带；缺失**不阻塞** | 不发送 | — |

@@ -81,7 +81,7 @@
   "busy_retry_budget_ms": 20000,
   "_busy_retry_budget_ms": "上游类错误重试的总时间预算（毫秒，从请求进入网关起算，超时不再继续重试）；默认 20000，给 60s 客户端超时留出上游生成时间；0 = 不限制",
   "pool_busy_throttle": true,
-  "_pool_busy_throttle": "全池级上游繁忙动态降速闸（按模型滑动窗口统计上游不健康占比 = 429 繁忙 + 5xx/传输故障 ÷ busy+fault+200 成功；偏高时自动降低该模型并发上限；不罚账号）。默认开启",
+  "_pool_busy_throttle": "全池级上游繁忙动态降速闸（按模型滑动窗口统计上游不健康占比 = 429 繁忙 + 5xx/传输故障 ÷ busy+fault+200 成功；偏高时自动降低该模型并发上限；窗口样本不足 min_samples 时只要出现 429/上游故障即按最低速；不罚账号）。默认开启",
   "pool_busy_throttle_window_seconds": 60,
   "_pool_busy_throttle_window_seconds": "降速闸统计窗口（秒）",
   "pool_busy_throttle_min_samples": 12,
