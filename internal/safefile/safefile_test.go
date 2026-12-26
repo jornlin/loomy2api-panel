@@ -148,3 +148,25 @@ func TestReadCustomValidator(t *testing.T) {
 		t.Fatalf("Read = %s, %v", got, err)
 	}
 }
+
+// TestOverwriteFallback 单文件 bind mount 上 rename 会 EBUSY，降级为原地覆盖写：
+// 内容被替换、权限保持、尾部旧内容不残留（O_TRUNC）。
+func TestOverwriteFallback(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(p, []byte(`{"old":"aaaaaaaaaaaaaaaaaaaa"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := overwrite(p, []byte(`{"new":1}`), 0o600); err != nil {
+		t.Fatalf("overwrite: %v", err)
+	}
+	if got := strings.TrimSpace(string(read(t, p))); got != `{"new":1}` {
+		t.Fatalf("内容 = %q（旧尾部残留？）", got)
+	}
+	st, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Errorf("权限 = %o，期望 600", st.Mode().Perm())
+	}
+}

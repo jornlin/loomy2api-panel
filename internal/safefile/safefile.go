@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"time"
 )
 
@@ -115,10 +116,41 @@ func replace(path string, b []byte, perm fs.FileMode) error {
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
+		// 单文件 bind mount（docker-compose 的 ./config.json:/app/config.json）：
+		// rename 替换挂载点会 EBUSY，降级为原地覆盖写（truncate + write + fsync）。
+		if errors.Is(err, syscall.EBUSY) {
+			if werr := overwrite(path, b, perm); werr != nil {
+				return werr
+			}
+			tmp = ""
+			return nil
+		}
 		return err
 	}
 	tmp = ""
 	return nil
+}
+
+// overwrite 原地覆盖写（不能 rename 的挂载点用）：写失败时文件可能残缺，
+// 调用方的 .bak / 读回校验兜底。先 truncate 再写，最后 fsync。
+func overwrite(path string, b []byte, perm fs.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, perm)
+	if err != nil {
+		// 不存在则创建（与 rename 语义对齐）
+		f, err = os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+		if err != nil {
+			return err
+		}
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // describe 说清楚坏在哪，供日志和报错使用。
