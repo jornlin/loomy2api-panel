@@ -153,6 +153,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/proxy/balance", p.withAuth(p.proxyRefreshBalance))
 	p.mux.HandleFunc("GET /panel/api/proxy/events", p.withAuth(p.proxyEvents))
 	p.mux.HandleFunc("POST /panel/api/proxy/release", p.withAuth(p.proxyRelease))
+	p.mux.HandleFunc("POST /panel/api/proxy/check", p.withAuth(p.proxyCheck))
 }
 
 // ServeHTTP 挂载到 /panel/。

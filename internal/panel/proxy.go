@@ -77,7 +77,30 @@ func (p *Panel) proxyRefreshBalance(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "snapshot": p.proxyPool.Snapshot()})
 }
 
+// proxyCheck 立即对活跃 IP 执行一次验活（自测）：POST /panel/api/proxy/check
+// body={"addr":"1.2.3.4:5678"}（单个）或空 / {"all":true}（全部活跃 IP）。
+// 验活失败的 IP 标 invalid 并从活跃列表摘除，需要人工释放才退出。
+func (p *Panel) proxyCheck(w http.ResponseWriter, r *http.Request) {
+	if p.proxyPool == nil {
+		writeErr(w, http.StatusBadRequest, "代理池未启用")
+		return
+	}
+	var body struct {
+		Addr string `json:"addr"`
+		All  bool   `json:"all"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	addr := strings.TrimSpace(body.Addr)
+	if body.All {
+		addr = ""
+	}
+	p.proxyPool.CheckNow(addr)
+	p.Logf("代理池：立即自测（%s）", map[bool]string{true: "全部活跃 IP", false: addr}[addr == ""])
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "snapshot": p.proxyPool.Snapshot()})
+}
+
 // proxyRelease 人工释放 IP：POST /panel/api/proxy/release body={"addr":"1.2.3.4:5678"} 或 {"all":true}
+// 只允许释放确实不可用的 IP（已失效 / 已到期）；健康活跃 IP 在生命周期内始终可用，不允许释放。
 // 释放后立即不再分配（state=released），不自动补位（等下次按需扩容再取新 IP）。
 func (p *Panel) proxyRelease(w http.ResponseWriter, r *http.Request) {
 	if p.proxyPool == nil {
@@ -94,17 +117,21 @@ func (p *Panel) proxyRelease(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.All {
 		n := p.proxyPool.ReleaseAll()
-		p.Logf("代理池：人工释放全部活跃 IP（%d 个）", n)
+		if n == 0 {
+			writeErr(w, http.StatusConflict, "当前没有不可用（已失效 / 已到期）的 IP 可释放")
+			return
+		}
+		p.Logf("代理池：人工释放全部不可用 IP（%d 个）", n)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "released": n, "snapshot": p.proxyPool.Snapshot()})
 		return
 	}
 	addr := strings.TrimSpace(body.Addr)
 	if addr == "" {
-		writeErr(w, http.StatusBadRequest, "缺少 addr（或传 all=true 释放全部）")
+		writeErr(w, http.StatusBadRequest, "缺少 addr（或传 all=true 释放全部不可用 IP）")
 		return
 	}
 	if !p.proxyPool.ReleaseIP(addr) {
-		writeErr(w, http.StatusNotFound, "未找到活跃 IP: "+addr)
+		writeErr(w, http.StatusConflict, "只能释放不可用（已失效 / 已到期）的 IP，活跃且健康的 IP 在生命周期内始终可用，不可释放："+addr)
 		return
 	}
 	p.Logf("代理池：人工释放 IP %s", addr)

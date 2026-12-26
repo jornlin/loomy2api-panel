@@ -37,14 +37,18 @@ type ProxyIP struct {
 	// InFlightAccounts 当前占用槽位的账号 → 占用槽位数（动态，仅展示，不参与路由）。
 	InFlightAccounts map[string]int `json:"in_flight_accounts,omitempty"`
 	// 统计
-	Requests    int64     `json:"requests"`
-	Success     int64     `json:"success"`
-	Fail        int64     `json:"fail"`
-	Tokens      int64     `json:"tokens"`
-	RiskLocks   int64     `json:"risk_locks"`
-	LastUsedAt  time.Time `json:"last_used_at,omitempty"`
+	Requests   int64     `json:"requests"`
+	Success    int64     `json:"success"`
+	Fail       int64     `json:"fail"`
+	Tokens     int64     `json:"tokens"`
+	RiskLocks  int64     `json:"risk_locks"`
+	LastUsedAt time.Time `json:"last_used_at,omitempty"`
+	// LastCheckAt/LastCheckOK 最近一次验活（自测）的时间与结果（LastCheckAt 为零 = 还没测过）。
 	LastCheckAt time.Time `json:"last_check_at,omitempty"`
-	Source      string    `json:"source,omitempty"`
+	LastCheckOK bool      `json:"last_check_ok"`
+	// LastError 最近一次经该 IP 的请求错误（成功即清空），面板展示用。
+	LastError string `json:"last_error,omitempty"`
+	Source    string `json:"source,omitempty"`
 	// 供应商侧剩余可提取数量（可选，面板展示用）。
 	OrderLeft int `json:"order_left,omitempty"`
 }

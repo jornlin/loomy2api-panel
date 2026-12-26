@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -281,6 +282,7 @@ func TestLifecycleLog(t *testing.T) {
 	cfg.Enabled = true
 	cfg.DirectMaxConcurrency = 0
 	cfg.IPCapacityConcurrency = 1
+	cfg.CheckIntervalSeconds = 0 // 关闭后台验活，避免干扰事件条数
 	p := NewPool(cfg, prov, dir+"/proxy.json", logPath)
 	defer p.Close()
 	p.BeginRequest()
@@ -289,6 +291,7 @@ func TestLifecycleLog(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	p.mu.Lock()
 	addr := p.ips[0].Addr
+	p.ips[0].State = "invalid" // 只有不可用 IP 才能被人工释放
 	p.mu.Unlock()
 	p.ReleaseIP(addr)
 	raw, err := os.ReadFile(logPath)
@@ -435,49 +438,115 @@ func TestRecordFailureAndRiskDoNotRetire(t *testing.T) {
 	}
 }
 
-// 人工释放：ReleaseIP 后不再被 Acquire 选中；ReleaseAll 释放全部。
+// 人工释放：只能释放确实不可用的 IP（invalid / expired）；健康活跃 IP 不允许释放。
+// ReleaseIP 后不再被 Acquire 选中；ReleaseAll 只释放不可用 IP。
 func TestReleaseIP(t *testing.T) {
 	p := newTestPool(t, DefaultConfig(), nil)
 	p.mu.Lock()
 	now := time.Now()
 	p.ips = []*ProxyIP{
-		{Addr: "a:1", State: "active", ExpiresAt: now.Add(time.Hour), Capacity: 1},
+		{Addr: "a:1", State: "invalid", ExpiresAt: now.Add(time.Hour), Capacity: 1},
 		{Addr: "b:2", State: "active", ExpiresAt: now.Add(time.Hour), Capacity: 1},
+		{Addr: "c:3", State: "expired", ExpiresAt: now.Add(-time.Hour), Capacity: 1},
 	}
-	p.byAddr["a:1"] = p.ips[0]
-	p.byAddr["b:2"] = p.ips[1]
+	for _, x := range p.ips {
+		p.byAddr[x.Addr] = x
+	}
 	p.cfg.Enabled = true
 	p.cfg.IPCapacityConcurrency = 1
 	p.mu.Unlock()
 
+	// 健康活跃 IP 不允许释放
+	if p.ReleaseIP("b:2") {
+		t.Fatal("活跃且健康的 IP 不应允许释放")
+	}
 	if !p.ReleaseIP("a:1") {
 		t.Fatal("ReleaseIP 应返回 true")
 	}
 	if p.ReleaseIP("a:1") {
 		t.Fatal("重复释放应返回 false")
 	}
-	// 释放后 a:1 不再被选中
+	// 释放后 a:1 不再被选中，只剩 b:2 可用
 	ip, rel := p.Acquire("u-1")
 	if ip == nil || ip.Addr != "b:2" {
 		t.Fatalf("释放 a:1 后应只选 b:2，得到 %v", ip)
 	}
 	rel()
-	// 释放全部
+	// 释放全部不可用 IP：只剩 c:3 可释放，b:2 保持 active
 	if n := p.ReleaseAll(); n != 1 {
-		t.Fatalf("ReleaseAll 应释放 1 个，得到 %d", n)
-	}
-	if ip, rel := p.Acquire("u-2"); ip != nil {
-		t.Fatalf("全部释放后应无可用 IP，得到 %v", ip)
-	} else {
-		rel()
+		t.Fatalf("ReleaseAll 应释放 1 个（c:3），得到 %d", n)
 	}
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	for _, x := range p.ips {
-		if x.State != "released" {
-			t.Errorf("%s 状态应为 released，得到 %s", x.Addr, x.State)
+		want := map[string]string{"a:1": "released", "b:2": "active", "c:3": "released"}[x.Addr]
+		if x.State != want {
+			t.Errorf("%s 状态应为 %s，得到 %s", x.Addr, want, x.State)
 		}
 	}
+}
+
+// CheckNow 立即自测：更新 LastCheckAt/LastCheckOK，失败标 invalid 并记录；成功清空 LastError。
+func TestCheckNowRecordsResult(t *testing.T) {
+	prov := &fakeProvider{alive: map[string]bool{}}
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.CheckIntervalSeconds = 0
+	p := newTestPool(t, cfg, prov)
+	p.mu.Lock()
+	now := time.Now()
+	p.ips = []*ProxyIP{
+		{Addr: "a:1", State: "active", ExpiresAt: now.Add(time.Hour), Capacity: 1},
+		{Addr: "b:2", State: "active", ExpiresAt: now.Add(time.Hour), Capacity: 1, LastError: "old"},
+	}
+	p.byAddr["a:1"] = p.ips[0]
+	p.byAddr["b:2"] = p.ips[1]
 	p.mu.Unlock()
+
+	// a:1 验活失败 → invalid + LastCheckOK=false
+	prov.mu.Lock()
+	prov.alive = map[string]bool{"b:2": true}
+	prov.mu.Unlock()
+	p.CheckNow("a:1")
+	p.mu.Lock()
+	a, b := p.byAddr["a:1"], p.byAddr["b:2"]
+	if a.State != "invalid" || a.LastCheckOK || a.LastCheckAt.IsZero() {
+		t.Fatalf("a:1 应标 invalid 且记录失败: %+v", a)
+	}
+	if !b.LastCheckAt.IsZero() {
+		t.Fatalf("只自测 a:1 时不应更新 b:2 的自测时间: %+v", b)
+	}
+	p.mu.Unlock()
+
+	// 全部自测：b:2 通过 → LastCheckOK=true，LastError 清空
+	p.CheckNow("")
+	p.mu.Lock()
+	b = p.byAddr["b:2"]
+	if !b.LastCheckOK || b.LastCheckAt.IsZero() || b.LastError != "" {
+		t.Fatalf("b:2 应通过自测并清空 LastError: %+v", b)
+	}
+	p.mu.Unlock()
+}
+
+// RecordFailure 记录 LastError，RecordSuccess 清空。
+func TestLastErrorTracking(t *testing.T) {
+	p := newTestPool(t, DefaultConfig(), nil)
+	p.mu.Lock()
+	p.ips = []*ProxyIP{{Addr: "a:1", State: "active", ExpiresAt: time.Now().Add(time.Hour)}}
+	p.byAddr["a:1"] = p.ips[0]
+	p.mu.Unlock()
+	p.RecordFailure("a:1", errors.New("upstream 502"))
+	p.mu.Lock()
+	if got := p.byAddr["a:1"].LastError; got != "upstream 502" {
+		t.Fatalf("LastError = %q", got)
+	}
+	p.mu.Unlock()
+	p.RecordSuccess("a:1", 10)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.byAddr["a:1"].LastError != "" {
+		t.Fatalf("成功后应清空 LastError，得到 %q", p.byAddr["a:1"].LastError)
+	}
 }
 
 // 旧状态文件里的 suspicious（连续失败/风控摘除）加载时恢复为 active（TTL 内继续可用），

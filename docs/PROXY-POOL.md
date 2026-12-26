@@ -29,8 +29,9 @@ config.proxy_pool ──▶ cmd/server（构造 provider + proxy.Pool + proxyAda
 - **按需弹性（只看并发）**：`neededIPs = ceil((inflight - direct_max_concurrency) / ip_capacity_concurrency)`，受 `max_ips` 封顶。`inflight` 由 `withAuth` 只对网关端点（chat/responses/messages/embeddings/images/search）计数；token 只做面板统计，不作判据。
 - **热路径扩容**：`BeginRequest` 在并发跨阈值时、`Acquire` 无空闲槽位时，异步 `ensureCapacity`（1s 节流 + `ensureMu` 串行，防供应商限频）；后台每 10s tick 兜底。
 - **TTL 用满不提前释放**：到期 `reapExpired` 标 `expired`，按需补新；低峰仍有活跃 IP 时继续复用（不浪费已买的）。
-- **主动验活**：每 `check_interval_seconds` 调 `Provider.CheckAlive`（接口失败跳过本轮，不整池误摘；供应商确认失效 → `invalid`）；Provider 不支持时走 `probe_url` 本地探测。
-- **失败/风控只统计不摘除**：`RecordFailure`/`RecordRisk` 只累加计数；**IP 在 TTL 生命周期内始终可用**。退出只有三种：TTL 到期（`expired`）、供应商验活确认失效（`invalid`）、人工释放（`released`，`ReleaseIP`/`ReleaseAll`）。
+- **主动验活（自测）**：每 `check_interval_seconds` 调 `Provider.CheckAlive`（接口失败跳过本轮，不整池误摘；供应商确认失效 → `invalid`）；Provider 不支持时走 `probe_url` 本地探测。每次验活更新 `last_check_at` / `last_check_ok`（面板「自测」列）；也可通过面板「立即自测」/ 每行「自测」按钮调 `CheckNow(addr)` 立刻执行。
+- **失败/风控只统计不摘除**：`RecordFailure`/`RecordRisk` 只累加计数；**IP 在 TTL 生命周期内始终可用**。退出只有三种：TTL 到期（`expired`）、供应商验活确认失效（`invalid`）、人工释放（`released`）。
+- **人工释放仅限确实不可用的 IP**：`ReleaseIP(addr)`/`ReleaseAll()` 只接受 `invalid` / `expired` 状态；活跃且健康的 IP 在生命周期内始终可用，不允许释放（接口返回 409）。`RecordFailure` 记 `last_error`（面板展示），`RecordSuccess` 或验活通过即清空。
 - **持久化**：`proxy.json`（活跃 IP + 统计 + 代理鉴权 `username/password`（重启后仍可用；面板 Snapshot 不回显）；重启后 `InFlight` 清零；旧 `suspicious` 状态加载为 `active`；旧文件缺鉴权时从 Provider 补齐）、`proxy-events.jsonl`（`acquire/expire/invalid/release` 事件，保留最近 64 条历史）。
 - **状态**：`FallbackDirect=false` 且无空闲槽位 → `ErrNoProxyExit`：server 返回 503、不罚账号、不换号重试。`FallbackAllowed` 在 `enabled=false` 时返回 true（未启用时始终可直连）。
 
@@ -74,12 +75,17 @@ config.proxy_pool ──▶ cmd/server（构造 provider + proxy.Pool + proxyAda
 
 ## 面板
 
-- 视图「代理池」：状态头 + 策略 chips + 4 项 KPI（活跃 IP / 槽位占用 / 当前并发 / 请求·失败）+ 活跃 IP 表（TTL 进度条 + `in_flight/capacity` 并发占用 + 当前占用账号 + 释放按钮）+ 生命周期事件表；「代理设置」弹层含字段与容量换算器。
+- 视图「代理池」：状态头 + 策略 chips + 4 项 KPI（活跃 IP / 槽位占用 / 当前并发 / 请求·失败）+ IP 表（状态：可用 / 待自测 / 自测失败 / 已失效 / 已到期 / 已释放；自测列：通过 / 失败 / 未测 + 最近验活时间；TTL 进度条 + `in_flight/capacity` 并发占用 + 当前占用账号 + 操作）+ 生命周期事件表；「代理设置」弹层含字段与容量换算器。
+  - 活跃 IP 行：`自测` 按钮（立即对该 IP 验活）；仅自测失败的行出现 `释放` 按钮。
+  - 最近不可用（`snapshot.recent`：已失效 / 已到期，不含已释放）也列出并标注状态，可 `释放`。
+  - 表头按钮：`立即自测`（全部活跃 IP 验活）、`释放不可用`（释放全部 `invalid`/`expired` IP，健康活跃 IP 不受影响）。
+  - 状态与自测悬停可看最近错误（`last_error`）。
 - 接口（均走 `withAuth`）：
-  - `GET /panel/api/proxy/status` → `{ok, enabled, snapshot}`（`proxyPool==nil` 时 `enabled=false`，`provider≠kuaidaili` 时 `message` 说明需重启）
+  - `GET /panel/api/proxy/status` → `{ok, enabled, snapshot}`（`snapshot` 含 `ips` 活跃 IP、`recent` 最近不可用 IP、`load`、`stats`；`proxyPool==nil` 时 `enabled=false`，`provider≠kuaidaili` 时 `message` 说明需重启）
   - `POST /panel/api/proxy/balance` → 供应商余额/剩余提取量（失败也回 snapshot + error）
   - `GET /panel/api/proxy/events?lines=200` → `proxy-events.jsonl` 尾部
-  - `POST /panel/api/proxy/release` → 人工释放：`{"addr":"..."}` 或 `{"all":true}`
+  - `POST /panel/api/proxy/check` → 立即自测：`{"addr":"..."}` 或 `{"all":true}` / 空 body（全部活跃 IP）
+  - `POST /panel/api/proxy/release` → 人工释放：`{"addr":"..."}` 或 `{"all":true}`；仅允许不可用（`invalid`/`expired`）IP，健康活跃 IP 或无可释放 IP 时返回 409
 - 配置走 `POST /panel/api/config`，只提交 `proxy_pool` 段；provider 变更返回 `restart_required: ["proxy_pool.provider"]`。
 
 ## 文件
@@ -92,7 +98,7 @@ config.proxy_pool ──▶ cmd/server（构造 provider + proxy.Pool + proxyAda
 | `internal/account/account.go` | 全局 `proxy` 设到 `transport.Proxy`；`SetProxyLookup` + `CallWithProxy`（登录链路按账号出口） |
 | `internal/server/handler.go` | `ProxyLoadReporter`、`withAuth` 采样 + `WithProxyAddr`、6 处 `Upstream.Do` 的 `IsNoProxyExit` → 503、`record()` 按 `r.Proxy` 补 token |
 | `internal/server/retry.go` | `attemptTrace.tokens`（`addTokens`/`totalTokens`）、`proxyAddr` |
-| `internal/panel/proxy.go` | 4 个代理接口（含 release）+ `ProxyConfigOf`（main 复用）+ `proxyPoolToMap` |
+| `internal/panel/proxy.go` | 5 个代理接口（含 check / release）+ `ProxyConfigOf`（main 复用）+ `proxyPoolToMap` |
 | `internal/panel/{panel.go,index.html,app.js}` | 面板字段、路由、热应用、脱敏还原、第 8 视图与设置弹层 |
 | `cmd/server/main.go` | 构造 provider/pool/adapter、注入 resolver/lookup/onRetire/h.SetProxyPool/pl.SetProxyPool/accClient.SetProxyLookup、typed-nil 防护 |
 | `internal/config/config.go` | `ProxyPoolConfig`、`DefaultProxyPool`、normalize、`Public` 脱敏、`Save` 重启识别、环境变量 |

@@ -732,6 +732,7 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
 .proxy-ev-empty { padding: 30px 16px; text-align: center; color: var(--ink-3); font-size: 12.5px; }
 .proxy-empty-hero { padding: 26px 17px; text-align: center; color: var(--ink-3); font-size: 13px; }
 .proxy-empty-hero b { color: var(--ink-2); font-weight: 550; }
+.proxy-ck-ago { font-size: 11px; color: var(--ink-3); margin-top: 2px; white-space: nowrap; }
 
 /* 代理池设置弹层 */
 .proxy-dlg { width: 720px; }
@@ -1354,16 +1355,17 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
       <div class="box">
         <header>
           <h3>活跃代理 IP</h3>
-          <span class="hint">并发槽位池：任何账号的请求可占任意槽位，请求结束归还</span>
+          <span class="hint">并发槽位池：任何账号的请求可占任意槽位，请求结束归还；IP 在生命周期内始终可用，仅不可用（自测失败/到期）时才能释放</span>
           <span class="grow"></span>
           <span class="note" id="proxyStatusNote">—</span>
-          <button type="button" class="xs ghost" id="btnProxyReleaseAll" title="释放全部活跃 IP（不再分配，等下次按需扩容再取新 IP）">释放全部</button>
+          <button type="button" class="xs ghost" id="btnProxyCheckAll" title="立即对全部活跃 IP 执行一次验活（自测）">立即自测</button>
+          <button type="button" class="xs ghost" id="btnProxyReleaseAll" title="释放全部不可用（已失效 / 已到期）的 IP；健康的活跃 IP 不可释放">释放不可用</button>
         </header>
         <div class="tbl-wrap">
           <table class="acc zebra">
             <thead><tr>
               <th class="mark" aria-hidden="true"></th>
-              <th>代理地址</th><th>状态</th><th>剩余有效期</th><th>到期时间</th>
+              <th>代理地址</th><th>状态</th><th>自测</th><th>剩余有效期</th><th>到期时间</th>
               <th>并发占用</th><th>请求</th><th>成功</th><th>失败</th><th>风控</th><th>Tokens</th><th>当前占用账号</th><th>操作</th>
             </tr></thead>
             <tbody id="proxyBody"></tbody>

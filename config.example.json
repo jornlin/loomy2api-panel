@@ -60,7 +60,7 @@
     "probe_url": "",
     "fallback_direct": true
   },
-  "_proxy_pool": "短效代理池（按需弹性）：低峰直连（并发 ≤ direct_max_concurrency），超出按 ip_capacity_concurrency 逐台取快代理私密代理 IP；每个 IP 提供 ip_capacity_concurrency 个并发槽位（任何账号可占任意槽位，请求结束归还）；IP 在 TTL 生命周期内始终可用（失败/风控只统计不摘除），仅到期/验活确认失效/人工释放退出；fallback_direct=true 无空闲槽位时回退直连，false 返回 503。provider 改动需重启，其余热生效",
+  "_proxy_pool": "短效代理池（按需弹性）：低峰直连（并发 ≤ direct_max_concurrency），超出按 ip_capacity_concurrency 逐台取快代理私密代理 IP；每个 IP 提供 ip_capacity_concurrency 个并发槽位（任何账号可占任意槽位，请求结束归还）；IP 在 TTL 生命周期内始终可用（失败/风控只统计不摘除），仅到期/验活确认失效退出，人工释放只限确实不可用（invalid/expired）的 IP；面板标注状态（可用/待自测/自测失败/已失效/已到期）与自测（验活）结果并支持立即自测；fallback_direct=true 无空闲槽位时回退直连，false 返回 503。provider 改动需重启，其余热生效",
 
   "default_model": "deepseek-v4.1-flash-1214",
   "strip_model_prefix": true,

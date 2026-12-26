@@ -3104,7 +3104,7 @@ async function loadProxy() {
     const evTb = $('proxyEventBody');
     if (!enabled) {
       if (box) box.innerHTML = '<div class="proxy-empty-hero" style="grid-column:1/-1"><b>代理池未启用</b> · 当前全部请求走原生直连。点击右上角「代理设置」即可开启。</div>';
-      if (tb) tb.innerHTML = '<tr><td colspan="11"><div class="empty"><div class="big">代理池未启用</div>开启后会在这里显示活跃代理 IP</div></td></tr>';
+      if (tb) tb.innerHTML = '<tr><td colspan="14"><div class="empty"><div class="big">代理池未启用</div>开启后会在这里显示活跃代理 IP</div></td></tr>';
       if ($('proxyStatusNote')) $('proxyStatusNote').textContent = '—';
     } else {
       const snap = d.snapshot || {};
@@ -3130,8 +3130,8 @@ async function loadProxy() {
         box.innerHTML = kpis.map(x => '<div class="kpi ' + x.c + '"><div class="k">' + esc(x.k) + '</div><div class="v">' + esc(String(x.v)) + '</div><div class="s">' + esc(x.s) + '</div></div>').join('');
       }
       if (tb) {
-        tb.innerHTML = ips.length ? ips.map(ip => {
-          const fmt = t => t ? new Date(t).toLocaleString('zh-CN', { hour12: false }) : '—';
+        const fmt = t => t ? new Date(t).toLocaleString('zh-CN', { hour12: false }) : '—';
+        const ipRow = ip => {
           const exp = ip.expires_at ? new Date(ip.expires_at).getTime() : 0;
           const acq = ip.acquired_at ? new Date(ip.acquired_at).getTime() : 0;
           const leftMs = exp ? Math.max(0, exp - now) : 0;
@@ -3139,16 +3139,36 @@ async function loadProxy() {
           const pct = Math.max(0, Math.min(100, totalMs ? (leftMs / totalMs * 100) : 0));
           const barCls = pct < 15 ? 'bad' : (pct < 35 ? 'warn' : '');
           const left = exp ? dur(leftMs / 1000) : '—';
-          const stateLabel = { active: '活跃', expired: '已到期', invalid: '已失效', released: '已释放' }[ip.state] || ip.state || '活跃';
-          const stateCls = ip.state === 'active' ? 'ok' : (ip.state === 'invalid' ? 'warn' : 'mute');
+          // 状态：活跃 IP 按自测结果细分「可用 / 待自测 / 自测失败」；其余按池状态。
+          const checked = !!ip.last_check_at;
+          const checkOK = ip.last_check_ok === true;
+          const stateLabel = {
+            active: !checked ? '待自测' : (checkOK ? '可用' : '自测失败'),
+            expired: '已到期', invalid: '已失效', released: '已释放',
+          }[ip.state] || ip.state || '可用';
+          const stateCls = ip.state !== 'active' ? 'mute' : (!checked ? 'warn' : (checkOK ? 'ok' : 'bad'));
+          const stateTitle = ip.last_error ? ('最近错误：' + ip.last_error) : '';
+          // 自测列：最近一次验活结果 + 时间；未测过显示「未测」。
+          const checkLabel = !checked ? '未测' : (checkOK ? '通过' : '失败');
+          const checkCls = !checked ? 'mute' : (checkOK ? 'ok' : 'bad');
+          const checkTitle = checked ? ('最近验活：' + fmt(ip.last_check_at) + '（' + ago(ip.last_check_at) + '）' + (ip.last_error ? '\n最近错误：' + ip.last_error : '')) : '尚未执行验活，点击「自测」';
+          const checkCell = '<span class="tag ' + checkCls + '" title="' + esc(checkTitle) + '">' + esc(checkLabel) + '</span>' +
+            (checked ? '<div class="proxy-ck-ago">' + esc(ago(ip.last_check_at)) + '</div>' : '');
           const inflight = Number(ip.in_flight) || 0;
           const cap = Number(ip.capacity) || (Number(px.ip_capacity_concurrency) || 15);
           const slotCls = inflight >= cap ? 'bad' : (inflight > cap / 2 ? 'warn' : '');
           const accs = Object.entries(ip.in_flight_accounts || {}).map(([k, v]) => k + (v > 1 ? '×' + v : '')).join(', ');
           const accTitle = accs || '当前无占用账号';
+          // 只有确实不可用的 IP（已失效/已到期/自测失败）才允许释放；健康活跃 IP 生命周期内始终可用。
+          const canRelease = ip.state === 'invalid' || ip.state === 'expired' || (ip.state === 'active' && checked && !checkOK);
+          const opCell = ip.state === 'active'
+            ? '<button type="button" class="xs ghost" data-proxy-check="' + esc(ip.addr) + '">自测</button>' +
+              (canRelease ? '<button type="button" class="xs ghost" data-proxy-release="' + esc(ip.addr) + '">释放</button>' : '')
+            : (canRelease ? '<button type="button" class="xs ghost" data-proxy-release="' + esc(ip.addr) + '">释放</button>' : '—');
           return '<tr><td class="mark" aria-hidden="true"><i></i></td>' +
             '<td style="font-family:var(--mono)">' + esc(ip.addr) + '</td>' +
-            '<td><span class="tag ' + stateCls + '">' + esc(stateLabel) + '</span></td>' +
+            '<td><span class="tag ' + stateCls + '" title="' + esc(stateTitle) + '">' + esc(stateLabel) + '</span></td>' +
+            '<td>' + checkCell + '</td>' +
             '<td><div class="proxy-rem"><span class="t">' + esc(left) + '</span><div class="bar ' + barCls + '"><i style="width:' + pct.toFixed(0) + '%"></i></div></div></td>' +
             '<td>' + esc(fmt(ip.expires_at)) + '</td>' +
             '<td class="num"><span class="tag ' + slotCls + '">' + inflight + ' / ' + cap + '</span></td>' +
@@ -3156,8 +3176,13 @@ async function loadProxy() {
             '<td class="num">' + (ip.fail || 0) + '</td><td class="num">' + (ip.risk_locks || 0) + '</td>' +
             '<td class="num" title="' + (ip.tokens || 0) + '">' + esc(fmtTok(ip.tokens)) + '</td>' +
             '<td title="' + esc(accTitle) + '">' + esc(accs ? (Object.keys(ip.in_flight_accounts || {}).length + ' 个') : '—') + '</td>' +
-            '<td><button type="button" class="xs ghost" data-proxy-release="' + esc(ip.addr) + '">释放</button></td></tr>';
-        }).join('') : '<tr><td colspan="13"><div class="empty"><div class="big">当前没有活跃代理 IP</div>低峰直连中，并发超过直连容量时会自动提取</div></td></tr>';
+            '<td style="white-space:nowrap">' + opCell + '</td></tr>';
+        };
+        const rows = ips.slice();
+        // 最近不可用（已失效 / 已到期 / 已释放）也列出来并标注状态，可人工释放。
+        const recent = (snap.recent || []).filter(ip => ip.state !== 'released' && !ips.some(x => x.addr === ip.addr));
+        const html = rows.map(ipRow).concat(recent.map(ipRow)).join('');
+        tb.innerHTML = html || '<tr><td colspan="14"><div class="empty"><div class="big">当前没有代理 IP</div>低峰直连中，并发超过直连容量时会自动提取</div></td></tr>';
       }
     }
     // 生命周期记录：JSONL 解析成表格（最新在上），解析失败的行忽略。
@@ -3303,13 +3328,28 @@ if ($('btnProxyCancel')) $('btnProxyCancel').onclick = () => closeProxySettings(
 if ($('btnProxyReload')) $('btnProxyReload').onclick = () => loadProxy();
 if ($('btnProxyBalance')) $('btnProxyBalance').onclick = refreshProxyBalance;
 
-// 人工释放单个 IP / 全部活跃 IP（释放后不再分配，等下次按需扩容再取新 IP）。
+// 立即自测（验活）：单个 IP 或全部活跃 IP。验活失败的 IP 标失效，需人工释放才退出。
+async function proxyCheck(addr) {
+  const body = addr ? { addr } : { all: true };
+  const d = await api('proxy/check', { method: 'POST', body: JSON.stringify(body) });
+  const snap = (d && d.snapshot) || {};
+  const bad = (snap.ips || []).filter(ip => ip.last_check_ok === false).length;
+  toast(addr ? ('已自测 ' + addr + (bad ? '：不可用' : '：通过')) : ('已自测全部活跃 IP' + (bad ? '，' + bad + ' 个不可用' : '，全部通过')), bad ? 'err' : 'ok');
+  await loadProxy();
+}
 if ($('proxyBody')) {
   $('proxyBody').addEventListener('click', async ev => {
+    const ck = ev.target.closest('button[data-proxy-check]');
+    if (ck) {
+      const addr = ck.dataset.proxyCheck;
+      ck.disabled = true;
+      try { await proxyCheck(addr); } catch (e) { toast('自测失败：' + e.message, 'err'); ck.disabled = false; }
+      return;
+    }
     const btn = ev.target.closest('button[data-proxy-release]');
     if (!btn) return;
     const addr = btn.dataset.proxyRelease;
-    if (!addr || !confirm('释放代理 IP ' + addr + '？释放后不再分配（不自动补位）。')) return;
+    if (!addr || !confirm('释放不可用的代理 IP ' + addr + '？释放后不再分配，等下次按需扩容再取新 IP。')) return;
     btn.disabled = true;
     try {
       await api('proxy/release', { method: 'POST', body: JSON.stringify({ addr }) });
@@ -3318,14 +3358,22 @@ if ($('proxyBody')) {
     } catch (e) { toast('释放失败：' + e.message, 'err'); btn.disabled = false; }
   });
 }
+if ($('btnProxyCheckAll')) {
+  $('btnProxyCheckAll').onclick = async () => {
+    const btn = $('btnProxyCheckAll');
+    btn.disabled = true;
+    try { await proxyCheck(''); } catch (e) { toast('自测失败：' + e.message, 'err'); }
+    finally { btn.disabled = false; }
+  };
+}
 if ($('btnProxyReleaseAll')) {
   $('btnProxyReleaseAll').onclick = async () => {
-    if (!confirm('释放全部活跃代理 IP？释放后不再分配（不自动补位）。')) return;
+    if (!confirm('释放全部不可用（已失效 / 已到期）的代理 IP？释放后不再分配，等下次按需扩容再取新 IP。')) return;
     const btn = $('btnProxyReleaseAll');
     btn.disabled = true;
     try {
       const d = await api('proxy/release', { method: 'POST', body: JSON.stringify({ all: true }) });
-      toast('已释放 ' + (d.released || 0) + ' 个 IP', 'ok');
+      toast('已释放 ' + (d.released || 0) + ' 个不可用 IP', 'ok');
       await loadProxy();
     } catch (e) { toast('释放失败：' + e.message, 'err'); }
     finally { btn.disabled = false; }

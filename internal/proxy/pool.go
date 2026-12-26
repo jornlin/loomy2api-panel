@@ -461,11 +461,18 @@ func (p *Pool) reapExpired() {
 	p.notifyRetired(retired)
 }
 
-func (p *Pool) checkAlive() {
+func (p *Pool) checkAlive() { p.checkAliveFor("") }
+
+// CheckNow 立即对活跃 IP 执行一次验活（自测）；addr 为空 = 全部活跃 IP。
+// 验活不通过的 IP 会标 invalid（供应商确认失效）并从活跃列表摘除。
+func (p *Pool) CheckNow(addr string) { p.checkAliveFor(addr) }
+
+// checkAliveFor 对活跃 IP（可限定 addr）执行一次验活，更新 LastCheckAt/LastCheckOK。
+func (p *Pool) checkAliveFor(addr string) {
 	p.mu.Lock()
 	addrs := make([]string, 0, len(p.ips))
 	for _, ip := range p.ips {
-		if ip.State == "active" {
+		if ip.State == "active" && (addr == "" || ip.Addr == addr) {
 			addrs = append(addrs, ip.Addr)
 		}
 	}
@@ -504,8 +511,15 @@ func (p *Pool) checkAlive() {
 		if ip.State != "active" {
 			continue
 		}
+		if addr != "" && ip.Addr != addr {
+			continue
+		}
 		ip.LastCheckAt = now
-		if !aliveSet[ip.Addr] {
+		ip.LastCheckOK = aliveSet[ip.Addr]
+		log.Printf("[proxy] 验活 %s: %v", ip.Addr, ip.LastCheckOK)
+		if ip.LastCheckOK {
+			ip.LastError = "" // 验活通过即认为出口可用，清空上次请求错误
+		} else {
 			ip.State = "invalid"
 			log.Printf("[proxy] 验活失败，摘除: %s", ip.Addr)
 			p.logEventLocked("invalid", ip)
@@ -513,6 +527,7 @@ func (p *Pool) checkAlive() {
 		}
 	}
 	p.mu.Unlock()
+	p.save()
 	p.notifyRetired(retired)
 }
 
@@ -661,6 +676,8 @@ func (p *Pool) Release(addr, uid string) {
 }
 
 // ReleaseIP 人工释放一个 IP：立即标 released，不再被 Acquire 选中。
+// 只允许释放确实不可用的 IP（invalid 供应商验活失败 / expired 已过有效期）；
+// 活跃且健康的 IP 不允许释放（在生命周期内始终可用，等到期自然回收）。
 // 不自动补位（等下次按需扩容再取新 IP）。返回是否找到并释放。
 func (p *Pool) ReleaseIP(addr string) bool {
 	if addr == "" {
@@ -668,7 +685,7 @@ func (p *Pool) ReleaseIP(addr string) bool {
 	}
 	p.mu.Lock()
 	ip := p.byAddr[addr]
-	if ip == nil || ip.State != "active" {
+	if ip == nil || (ip.State != "invalid" && ip.State != "expired") {
 		p.mu.Unlock()
 		return false
 	}
@@ -681,12 +698,13 @@ func (p *Pool) ReleaseIP(addr string) bool {
 	return true
 }
 
-// ReleaseAll 人工释放全部活跃 IP，返回释放数量。
+// ReleaseAll 人工释放全部不可用 IP（invalid / expired），返回释放数量。
+// 活跃且健康的 IP 不受影响（生命周期内始终可用，不因人工释放被浪费）。
 func (p *Pool) ReleaseAll() int {
 	p.mu.Lock()
 	var addrs []string
 	for _, ip := range p.ips {
-		if ip.State != "active" {
+		if ip.State != "invalid" && ip.State != "expired" {
 			continue
 		}
 		ip.State = "released"
@@ -713,6 +731,7 @@ func (p *Pool) RecordSuccess(addr string, tokens int64) {
 	ip.Requests++
 	ip.Success++
 	ip.Tokens += tokens
+	ip.LastError = ""
 	ip.LastUsedAt = p.now()
 	p.stats.TotalReqs++
 }
@@ -746,6 +765,7 @@ func (p *Pool) RecordFailure(addr string, err error) {
 	p.stats.TotalReqs++
 	p.stats.TotalFail++
 	if err != nil {
+		ip.LastError = err.Error()
 		p.stats.LastError = err.Error()
 	}
 }
@@ -779,7 +799,7 @@ func (p *Pool) notifyRetired(addrs []string) {
 	}
 }
 
-// Snapshot 返回面板展示快照：当前活跃 IP + 统计 + 槽位占用。
+// Snapshot 返回面板展示快照：当前活跃 IP + 最近不可用（已失效/已到期/已释放）+ 统计 + 槽位占用。
 func (p *Pool) Snapshot() map[string]any {
 	conc, _ := p.SnapshotLoad()
 	needed := p.neededIPs()
@@ -791,29 +811,43 @@ func (p *Pool) Snapshot() map[string]any {
 	defer p.mu.Unlock()
 	now := p.now()
 	active := make([]*ProxyIP, 0, len(p.ips))
+	recent := make([]*ProxyIP, 0, 8)
 	usedSlots := 0
 	for _, ip := range p.ips {
-		if ip.State == "active" && now.Before(ip.ExpiresAt) {
-			cp := *ip
-			cp.Capacity = capPer
-			cp.Username, cp.Password = "", "" // 凭据不通过面板 API 回显
-			usedSlots += cp.InFlight
-			if len(ip.InFlightAccounts) > 0 {
-				cp.InFlightAccounts = make(map[string]int, len(ip.InFlightAccounts))
-				for k, v := range ip.InFlightAccounts {
-					cp.InFlightAccounts[k] = v
-				}
+		cp := *ip
+		cp.Capacity = capPer
+		cp.Username, cp.Password = "", "" // 凭据不通过面板 API 回显
+		if len(ip.InFlightAccounts) > 0 {
+			cp.InFlightAccounts = make(map[string]int, len(ip.InFlightAccounts))
+			for k, v := range ip.InFlightAccounts {
+				cp.InFlightAccounts[k] = v
 			}
-			active = append(active, &cp)
 		}
+		if ip.State == "active" && now.Before(ip.ExpiresAt) {
+			usedSlots += cp.InFlight
+			active = append(active, &cp)
+			continue
+		}
+		// 过期但状态仍标 active 的，面板按「已到期」展示（reap 周期内）。
+		if cp.State == "active" {
+			cp.State = "expired"
+		}
+		cp.InFlight = 0
+		cp.InFlightAccounts = nil
+		recent = append(recent, &cp)
 	}
 	sort.Slice(active, func(i, j int) bool { return active[i].Addr < active[j].Addr })
+	sort.Slice(recent, func(i, j int) bool { return recent[i].ExpiresAt.After(recent[j].ExpiresAt) })
+	if len(recent) > 20 {
+		recent = recent[:20]
+	}
 	st := p.stats
 	st.Enabled = p.cfg.Enabled
 	st.ActiveIPs = len(active)
 	return map[string]any{
 		"stats":  st,
 		"ips":    active,
+		"recent": recent,
 		"config": p.cfg,
 		"load": map[string]any{
 			"concurrency": conc, "needed_ips": needed,

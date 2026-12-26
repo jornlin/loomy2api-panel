@@ -15,8 +15,8 @@ import (
 	"github.com/misakano7545/loomy2api-panel/internal/proxy"
 )
 
-// fakeProxyProvider 测试用 Provider（无网络）。
-type fakeProxyProvider struct{}
+// fakeProxyProvider 测试用 Provider（无网络）。alive 非 nil 时只返回其中地址（可模拟验活失败）。
+type fakeProxyProvider struct{ alive map[string]bool }
 
 func (f *fakeProxyProvider) Name() string { return "fake" }
 func (f *fakeProxyProvider) Fetch(ctx context.Context, n int) ([]proxy.ProxyIP, error) {
@@ -27,7 +27,16 @@ func (f *fakeProxyProvider) Fetch(ctx context.Context, n int) ([]proxy.ProxyIP, 
 	return out, nil
 }
 func (f *fakeProxyProvider) CheckAlive(ctx context.Context, addrs []string) ([]string, error) {
-	return addrs, nil
+	if f.alive == nil {
+		return addrs, nil
+	}
+	out := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		if f.alive[a] {
+			out = append(out, a)
+		}
+	}
+	return out, nil
 }
 func (f *fakeProxyProvider) ValidSeconds(ctx context.Context, addrs []string) (map[string]int64, error) {
 	return nil, nil
@@ -274,7 +283,7 @@ func TestSaveConfigPartialProxyPoolKeepsOtherFields(t *testing.T) {
 	}
 }
 
-// TestProxyReleaseAPI 人工释放单个 IP / 全部活跃 IP。
+// TestProxyReleaseAPI 只允许释放不可用 IP：健康活跃 IP → 409；自测失败（不可用）后可释放。
 func TestProxyReleaseAPI(t *testing.T) {
 	pl, _ := newTestPanel(t)
 	cfg := proxy.DefaultConfig()
@@ -288,40 +297,50 @@ func TestProxyReleaseAPI(t *testing.T) {
 	// 触发扩容拿一个活跃 IP（异步）。
 	pool.BeginRequest()
 	defer pool.EndRequest(0)
-	waitIP := func() string {
+	waitIP := func() *proxy.ProxyIP {
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
 			snap := pool.Snapshot()
 			if ips, _ := snap["ips"].([]*proxy.ProxyIP); len(ips) > 0 {
-				return ips[0].Addr
+				return ips[0]
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
-		return ""
+		return nil
 	}
-	addr := waitIP()
-	if addr == "" {
+	ip := waitIP()
+	if ip == nil {
 		t.Fatal("等待扩容拿 IP 超时")
 	}
+	addr := ip.Addr
 
-	// 释放单个
+	// 健康活跃 IP 不允许释放 → 409
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/panel/api/proxy/release", strings.NewReader(`{"addr":"`+addr+`"}`))
 	req.Header.Set("Content-Type", "application/json")
 	pl.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("释放码 %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusConflict {
+		t.Fatalf("健康活跃 IP 应 409，得到 %d: %s", w.Code, w.Body.String())
 	}
-	if ips, _ := pool.Snapshot()["ips"].([]*proxy.ProxyIP); len(ips) != 0 {
-		t.Fatalf("释放后应无活跃 IP，得到 %d", len(ips))
-	}
-	// 再释放同一个 → 404
+	// 全部释放：没有不可用 IP → 409
 	w = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodPost, "/panel/api/proxy/release", strings.NewReader(`{"addr":"`+addr+`"}`))
+	req = httptest.NewRequest(http.MethodPost, "/panel/api/proxy/release", strings.NewReader(`{"all":true}`))
 	req.Header.Set("Content-Type", "application/json")
 	pl.ServeHTTP(w, req)
-	if w.Code != http.StatusNotFound {
-		t.Fatalf("重复释放应 404，得到 %d", w.Code)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("无不可用 IP 时 all 释放应 409，得到 %d: %s", w.Code, w.Body.String())
+	}
+	// 自测（fakeProvider 验活通过）→ 200，ip 保留在活跃列表
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/panel/api/proxy/check", strings.NewReader(`{"addr":"`+addr+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	pl.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("自测应 200，得到 %d: %s", w.Code, w.Body.String())
+	}
+	snap, _ := pool.Snapshot()["ips"].([]*proxy.ProxyIP)
+	if len(snap) != 1 || !snap[0].LastCheckOK || snap[0].LastCheckAt.IsZero() {
+		t.Fatalf("自测后应记录通过: %+v", snap)
 	}
 	// 缺 addr 且 all=false → 400
 	w = httptest.NewRecorder()
