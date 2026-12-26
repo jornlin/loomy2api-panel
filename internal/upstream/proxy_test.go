@@ -11,21 +11,38 @@ import (
 	"time"
 )
 
-// fakeRouter 可控的 ProxyRouter：pick 固定返回 exit，FallbackAllowed 可设。
+// fakeRouter 可控的 ProxyRouter：Acquire 固定返回 exit，FallbackAllowed 可设。
 type fakeRouter struct {
 	mu       sync.Mutex
 	exit     *ProxyExit
 	fallback bool
+	acquired int
+	released int
 	success  []string
 	failure  []string
 	risk     []string
 	tokens   int64
 }
 
-func (f *fakeRouter) PickForAccount(uid string) *ProxyExit {
+func (f *fakeRouter) Acquire(uid string) (*ProxyExit, func()) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.exit
+	exit := f.exit
+	if exit != nil {
+		f.acquired++
+	}
+	f.mu.Unlock()
+	if exit == nil {
+		return nil, func() {}
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			f.mu.Lock()
+			f.released++
+			f.mu.Unlock()
+		})
+	}
+	return exit, release
 }
 func (f *fakeRouter) FallbackAllowed() bool {
 	f.mu.Lock()
@@ -57,9 +74,9 @@ func (f *fakeRouter) RecordRisk(addr string) {
 // TestClientForNoRouter 未注入 router：直连（返回默认 HTTP client，代理地址为空）。
 func TestClientForNoRouter(t *testing.T) {
 	c := NewClient("https://example.com/api/v1", "2.0.0", "", 5*time.Second)
-	cl, addr := c.clientFor("sess-1")
-	if cl != c.HTTP || addr != "" {
-		t.Fatalf("无 router 应直连: cl=%v addr=%q", cl, addr)
+	cl, lease := c.clientFor("sess-1")
+	if cl != c.HTTP || lease != nil {
+		t.Fatalf("无 router 应直连: cl=%v lease=%v", cl, lease)
 	}
 }
 
@@ -75,26 +92,34 @@ func TestClientForRoutesThroughProxy(t *testing.T) {
 	r := &fakeRouter{exit: &ProxyExit{Addr: "10.0.0.1:8080"}, fallback: true}
 	c.SetProxyRouter(r)
 
-	cl, addr := c.clientFor("sess-1")
+	cl, lease := c.clientFor("sess-1")
 	if cl == nil || cl == c.HTTP {
 		t.Fatalf("应返回代理 client（独立于默认 HTTP client）")
 	}
-	if addr != "10.0.0.1:8080" {
-		t.Fatalf("addr = %q", addr)
+	if lease.Addr() != "10.0.0.1:8080" {
+		t.Fatalf("addr = %q", lease.Addr())
 	}
 	// 同一出口的第二次调用应命中缓存（同一 client 指针）。
 	if cl2, _ := c.clientFor("sess-1"); cl2 != cl {
 		t.Fatalf("同一出口应复用缓存的 client")
 	}
+	// 归还槽位：release 幂等（只计一次）
+	lease.Release()
+	lease.Release()
+	r.mu.Lock()
+	if r.acquired != 2 || r.released != 1 {
+		t.Fatalf("槽位占用/归还计数不对: acquired=%d released=%d", r.acquired, r.released)
+	}
+	r.mu.Unlock()
 }
 
 // TestClientForFallbackDenied 无可用出口且不允许回退 → nil client（调用方报 503）。
 func TestClientForFallbackDenied(t *testing.T) {
 	c := NewClient("https://example.com/api/v1", "2.0.0", "", 5*time.Second)
 	c.SetProxyRouter(&fakeRouter{exit: nil, fallback: false})
-	cl, addr := c.clientFor("sess-1")
-	if cl != nil || addr != "" {
-		t.Fatalf("不允许回退时应返回 nil client: cl=%v addr=%q", cl, addr)
+	cl, lease := c.clientFor("sess-1")
+	if cl != nil || lease != nil {
+		t.Fatalf("不允许回退时应返回 nil client: cl=%v lease=%v", cl, lease)
 	}
 }
 
@@ -102,9 +127,9 @@ func TestClientForFallbackDenied(t *testing.T) {
 func TestClientForFallbackAllowed(t *testing.T) {
 	c := NewClient("https://example.com/api/v1", "2.0.0", "", 5*time.Second)
 	c.SetProxyRouter(&fakeRouter{exit: nil, fallback: true})
-	cl, addr := c.clientFor("sess-1")
-	if cl != c.HTTP || addr != "" {
-		t.Fatalf("允许回退应直连: cl=%v addr=%q", cl, addr)
+	cl, lease := c.clientFor("sess-1")
+	if cl != c.HTTP || lease != nil {
+		t.Fatalf("允许回退应直连: cl=%v lease=%v", cl, lease)
 	}
 }
 
@@ -113,15 +138,19 @@ func TestClientForAccountProxyOverride(t *testing.T) {
 	c := NewClient("https://example.com/api/v1", "2.0.0", "", 5*time.Second)
 	c.SetAccountResolver(func(s string) string { return "loomy-0001" })
 	c.SetAccountProxyLookup(func(uid string) string { return "http://127.0.0.1:7890" })
-	c.SetProxyRouter(&fakeRouter{exit: &ProxyExit{Addr: "10.0.0.1:8080"}, fallback: true})
+	r := &fakeRouter{exit: &ProxyExit{Addr: "10.0.0.1:8080"}, fallback: true}
+	c.SetProxyRouter(r)
 
-	cl, addr := c.clientFor("sess-1")
-	if cl == nil || addr != "http://127.0.0.1:7890" {
-		t.Fatalf("账号级 proxy 应优先: addr=%q", addr)
+	cl, lease := c.clientFor("sess-1")
+	if cl == nil || lease.Addr() != "http://127.0.0.1:7890" {
+		t.Fatalf("账号级 proxy 应优先: addr=%q", lease.Addr())
 	}
-	if addr := c.ProxyAddrForUID(c.ResolveAccount("sess-1")); addr != "http://127.0.0.1:7890" {
-		t.Fatalf("ProxyAddrForUID = %q", addr)
+	// 账号级出口不占池槽位（Acquire 不应被调用）
+	r.mu.Lock()
+	if r.acquired != 0 {
+		t.Fatalf("账号级 proxy 不应占用池槽位: acquired=%d", r.acquired)
 	}
+	r.mu.Unlock()
 }
 
 // TestDoNoProxyExit 代理池启用 + 不回退 + 无出口：Do 返回 ErrNoProxyExit。
@@ -200,19 +229,22 @@ func TestDoSuccessRecordsExit(t *testing.T) {
 	if len(r.success) != 1 {
 		t.Fatalf("经代理成功应记 1 次 success，实际 %v", r.success)
 	}
+	// 非流式 200：读完响应体即归还槽位
+	r.mu.Lock()
+	if r.acquired != 1 || r.released != 1 {
+		t.Fatalf("非流式读完应归还槽位: acquired=%d released=%d", r.acquired, r.released)
+	}
+	r.mu.Unlock()
 }
 
-// TestNoteProxySuccessAddsTokensOnly 补记 token 不重复计 Requests/Success。
-// Do 里已按 2xx 记过一次成功；NoteProxySuccessUID 只调 AddTokens。
+// TestNoteProxySuccessAddsTokensOnly 按实际出口地址补记 token 不重复计 Requests/Success。
 func TestNoteProxySuccessAddsTokensOnly(t *testing.T) {
 	r := &fakeRouter{exit: &ProxyExit{Addr: "10.0.0.1:8080"}, fallback: true}
 	c := NewClient("https://example.com/api/v1", "2.0.0", "", 5*time.Second)
 	c.SetProxyRouter(r)
-	c.SetAccountProxyLookup(func(uid string) string { return "" })
-	c.SetAccountResolver(func(s string) string { return "loomy-0001" })
 
 	c.recordExit("10.0.0.1:8080", 200, nil) // Do 记录的 1 次成功
-	c.NoteProxySuccessUID("loomy-0001", 1234)
+	c.NoteProxySuccessAddr("10.0.0.1:8080", 1234)
 
 	r.mu.Lock()
 	successCount := len(r.success)
@@ -226,35 +258,12 @@ func TestNoteProxySuccessAddsTokensOnly(t *testing.T) {
 	}
 }
 
-// TestProxyAddrForUID 按账号名查出口地址（走 AccountProxy 优先 > 代理池）。
-func TestProxyAddrForUID(t *testing.T) {
-	r := &fakeRouter{exit: &ProxyExit{Addr: "10.0.0.1:8080"}, fallback: true}
-	c := NewClient("https://example.com/api/v1", "2.0.0", "", 5*time.Second)
-	c.SetProxyRouter(r)
-	c.SetAccountProxyLookup(func(uid string) string {
-		if uid == "special" {
-			return "http://127.0.0.1:7890"
-		}
-		return ""
-	})
-	if got := c.ProxyAddrForUID("normal"); got != "10.0.0.1:8080" {
-		t.Errorf("普通账号应走池出口，实际 %q", got)
-	}
-	if got := c.ProxyAddrForUID("special"); got != "http://127.0.0.1:7890" {
-		t.Errorf("账号级 proxy 应优先，实际 %q", got)
-	}
-	if got := c.ProxyAddrForUID(""); got != "10.0.0.1:8080" {
-		// 空 uid 仍会走池的兜底分组 -> 有 exit
-		t.Logf("空 uid addr = %q", got)
-	}
-}
-
-// TestAddTokensNoRouter 无 router / 无出口时 NoteProxySuccessUID 直接 no-op，不 panic。
+// TestAddTokensNoRouter 无 router / 空地址时 NoteProxySuccessAddr 直接 no-op，不 panic。
 func TestAddTokensNoRouter(t *testing.T) {
 	c := NewClient("https://example.com/api/v1", "2.0.0", "", 5*time.Second)
-	c.NoteProxySuccessUID("loomy-0001", 100) // nil router
+	c.NoteProxySuccessAddr("10.0.0.1:8080", 100) // nil router
 	c.SetProxyRouter(&fakeRouter{exit: nil, fallback: true})
-	c.NoteProxySuccessUID("loomy-0001", 100) // 无出口
+	c.NoteProxySuccessAddr("", 100) // 空地址
 }
 
 // TestGlobalProxyWired 全局 config.proxy 真正设到 transport.Proxy（以前只存字段没生效）。
@@ -289,16 +298,61 @@ func TestEvictProxyClientReclaimsCache(t *testing.T) {
 	c := NewClient("https://example.com/api/v1", "2.0.0", "", 5*time.Second)
 	c.SetProxyRouter(&fakeRouter{exit: &ProxyExit{Addr: "10.0.0.1:8080", Username: "u", Password: "p"}, fallback: true})
 
-	cl1, addr := c.clientFor("sess-1")
-	if cl1 == nil || addr != "10.0.0.1:8080" {
-		t.Fatalf("应走代理: cl=%v addr=%q", cl1, addr)
+	cl1, lease1 := c.clientFor("sess-1")
+	if cl1 == nil || lease1.Addr() != "10.0.0.1:8080" {
+		t.Fatalf("应走代理: cl=%v addr=%q", cl1, lease1.Addr())
 	}
+	lease1.Release()
 	// 摘除该出口：缓存应被回收，下次调用拿到新的 client 实例。
 	c.EvictProxyClient("10.0.0.1:8080")
-	cl2, _ := c.clientFor("sess-1")
+	cl2, lease2 := c.clientFor("sess-1")
 	if cl2 == cl1 {
 		t.Fatal("摘除后应重建 client（缓存已回收）")
 	}
+	lease2.Release()
+}
+
+// TestDoStreamingLeaseReleasedOnBodyClose 流式响应：槽位在 body Close 时归还（不是 Do 返回时）。
+func TestDoStreamingLeaseReleasedOnBodyClose(t *testing.T) {
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[]}\n\n"))
+	}))
+	defer proxySrv.Close()
+	c := NewClient("http://upstream.invalid/api/v1", "2.0.0", "", 5*time.Second)
+	r := &fakeRouter{exit: &ProxyExit{Addr: strings.TrimPrefix(proxySrv.URL, "http://")}, fallback: true}
+	c.SetProxyRouter(r)
+
+	resp, err := c.Do(context.Background(), http.MethodPost, "chat/completions", "sess-1", map[string]any{"stream": true}, nil)
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	r.mu.Lock()
+	if r.acquired != 1 || r.released != 0 {
+		t.Fatalf("流式请求在 body Close 前不应归还: acquired=%d released=%d", r.acquired, r.released)
+	}
+	r.mu.Unlock()
+	_ = resp.Body.Close()
+	r.mu.Lock()
+	if r.released != 1 {
+		t.Fatalf("body Close 应归还槽位: released=%d", r.released)
+	}
+	r.mu.Unlock()
+}
+
+// TestDoErrorReleasesLease 连接失败（无法连接代理）时立即归还槽位。
+func TestDoErrorReleasesLease(t *testing.T) {
+	c := NewClient("http://upstream.invalid/api/v1", "2.0.0", "", 2*time.Second)
+	r := &fakeRouter{exit: &ProxyExit{Addr: "127.0.0.1:1"}, fallback: true} // 不可达代理
+	c.SetProxyRouter(r)
+	if _, err := c.Do(context.Background(), http.MethodGet, "models", "sess-1", nil, nil); err == nil {
+		t.Fatal("应返回连接错误")
+	}
+	r.mu.Lock()
+	if r.acquired != 1 || r.released != 1 {
+		t.Fatalf("连接失败应归还槽位: acquired=%d released=%d", r.acquired, r.released)
+	}
+	r.mu.Unlock()
 }
 
 // TestRecordExitAfterEnvelopeRejudge 200+业务错误信封（如会话失效 100002）改判 502 后

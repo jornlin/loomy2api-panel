@@ -1346,7 +1346,7 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
             代理设置
           </button>
         </div>
-        <p class="proxy-desc" id="proxyDesc">低峰直连，在飞并发超过直连容量时自动提取短效 IP；到期淘汰后按需补新，失效 IP 立即摘除。</p>
+        <p class="proxy-desc" id="proxyDesc">低峰直连，在飞并发超过直连容量时自动提取短效 IP；每个 IP 提供 N 个并发槽位（任何账号可占），请求结束归还；IP 在生命周期内始终可用。</p>
         <div class="proxy-policy" id="proxyPolicy"></div>
         <div class="kpis k4" id="proxyStats"></div>
       </div>
@@ -1354,16 +1354,17 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
       <div class="box">
         <header>
           <h3>活跃代理 IP</h3>
-          <span class="hint">账号按固定分组绑定出口，同组整批换 IP</span>
+          <span class="hint">并发槽位池：任何账号的请求可占任意槽位，请求结束归还</span>
           <span class="grow"></span>
           <span class="note" id="proxyStatusNote">—</span>
+          <button type="button" class="xs ghost" id="btnProxyReleaseAll" title="释放全部活跃 IP（不再分配，等下次按需扩容再取新 IP）">释放全部</button>
         </header>
         <div class="tbl-wrap">
           <table class="acc zebra">
             <thead><tr>
               <th class="mark" aria-hidden="true"></th>
               <th>代理地址</th><th>状态</th><th>剩余有效期</th><th>到期时间</th>
-              <th>请求</th><th>成功</th><th>失败</th><th>风控</th><th>Tokens</th><th>绑定账号</th>
+              <th>并发占用</th><th>请求</th><th>成功</th><th>失败</th><th>风控</th><th>Tokens</th><th>当前占用账号</th><th>操作</th>
             </tr></thead>
             <tbody id="proxyBody"></tbody>
           </table>
@@ -1373,7 +1374,7 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
       <div class="box">
         <header>
           <h3>生命周期记录</h3>
-          <span class="hint">提取 / 到期 / 失效 / 风控摘除，均带承接统计</span>
+          <span class="hint">提取 / 到期 / 失效 / 人工释放，均带承接统计</span>
           <span class="grow"></span>
           <span class="note" id="proxyLogNote">—</span>
         </header>
@@ -1382,7 +1383,7 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
             <thead><tr>
               <th class="mark" aria-hidden="true"></th>
               <th>时间</th><th>事件</th><th>代理地址</th><th>存活时长</th>
-              <th>请求</th><th>成功</th><th>失败</th><th>风控</th><th>Tokens</th><th>绑定账号</th>
+              <th>请求</th><th>成功</th><th>失败</th><th>风控</th><th>Tokens</th><th>并发占用</th>
             </tr></thead>
             <tbody id="proxyEventBody"></tbody>
           </table>
@@ -1684,15 +1685,12 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
             <label class="fld"><span class="lb">直连容量 · 并发上限</span>
               <input name="proxy_direct_max_concurrency" type="number" min="0" placeholder="10">
               <span class="hint">在飞并发 ≤ 该值时全部直连，不消耗 IP</span></label>
-            <label class="fld"><span class="lb">单 IP 并发承载</span>
-              <input name="proxy_ip_capacity_concurrency" type="number" min="1" placeholder="18">
-              <span class="hint">按快代理 20 req/s 留余量取 18</span></label>
+            <label class="fld"><span class="lb">单 IP 并发槽位</span>
+              <input name="proxy_ip_capacity_concurrency" type="number" min="1" placeholder="15">
+              <span class="hint">每个 IP 的并发槽位数（默认 15，任何账号可占任意槽位）</span></label>
             <label class="fld"><span class="lb">最大 IP 数</span>
               <input name="proxy_max_ips" type="number" min="0" placeholder="8">
               <span class="hint">同时在线的代理 IP 上限（0 = 不限，受供应商配额约束）</span></label>
-            <label class="fld"><span class="lb">每 IP 绑定账号数</span>
-              <input name="proxy_accounts_per_ip" type="number" min="0" placeholder="40">
-              <span class="hint">账号—IP 固定分组，同组整批换 IP；0 = 纯哈希分配</span></label>
           </div>
           <div class="ps-calc">
             <div class="row">

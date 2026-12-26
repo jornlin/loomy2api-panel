@@ -388,7 +388,7 @@ POST {base}/onboarding/tasks/complete   body {"key":"..."} → data{alreadyCompl
 
 - 客户端身份字段（`devid` / `ua` / `modelid` / `version`）是**常量**，
   改这些不会降低风控判定，反而更显眼。
-- 真正决定风险画像的是网络出口；本项目提供短效代理池 `proxy_pool`（按账号固定分组走不同出口，见 `docs/PROXY-POOL.md`）、账号级 `proxy` 与全局 `proxy` 兜底。
+- 真正决定风险画像的是网络出口；本项目提供短效代理池 `proxy_pool`（IP 并发槽位池：每 IP 15 个并发槽位、任何账号可占任意槽位，见 `docs/PROXY-POOL.md`）、账号级 `proxy` 与全局 `proxy` 兜底。
 - 请求归属头（`ChatId` / `MsgId` / `TurnId`）影响积分记账口径，建议透传。
 - 2.0.0 新增的身份头（`X-Loomy-Client` 等）只是自报版本，换值不等于换设备；
   设备级风控仍看设备证据（`X-Loomy-Device-Token`）与网络出口。

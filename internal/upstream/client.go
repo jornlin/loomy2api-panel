@@ -193,13 +193,15 @@ func (c *Client) Do(ctx context.Context, method, suffix, session string, payload
 	}
 	req.Header = c.Headers(session, extra)
 
-	client, proxyAddr := c.clientFor(session)
+	client, lease := c.clientFor(session)
 	if client == nil {
 		return nil, ErrNoProxyExit
 	}
+	recordProxyAddr(ctx, lease.Addr())
 	resp, err := client.Do(req)
 	if err != nil {
-		c.recordExit(proxyAddr, 0, err)
+		lease.Release()
+		c.recordExit(lease.Addr(), 0, err)
 		return nil, err
 	}
 	// 先不改记账：200+业务错误信封会被下面改判，改判后的最终状态才是真实的。
@@ -209,19 +211,24 @@ func (c *Client) Do(ctx context.Context, method, suffix, session string, payload
 	if resp.StatusCode == http.StatusOK && !strings.Contains(resp.Header.Get("Content-Type"), "event-stream") {
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 		_ = resp.Body.Close()
+		lease.Release()
 		if readErr != nil {
 			// 读响应体失败：出口可能在传输中断了，按传输错误记一笔。
-			c.recordExit(proxyAddr, 0, readErr)
+			c.recordExit(lease.Addr(), 0, readErr)
 			return nil, readErr
 		}
 		status := resp.StatusCode
 		if errEnvelope(raw) {
 			status = http.StatusBadGateway
 		}
-		c.recordExit(proxyAddr, status, nil)
+		c.recordExit(lease.Addr(), status, nil)
 		return &Response{Status: status, Header: resp.Header, Body: io.NopCloser(bytes.NewReader(raw))}, nil
 	}
-	c.recordExit(proxyAddr, resp.StatusCode, nil)
+	c.recordExit(lease.Addr(), resp.StatusCode, nil)
+	// 流式/非 200：body 读完或 Close 时归还槽位（调用方各路径都会 Close）。
+	if lease != nil {
+		resp.Body = &releaseBody{ReadCloser: resp.Body, lease: lease}
+	}
 	return &Response{Status: resp.StatusCode, Header: resp.Header, Body: resp.Body}, nil
 }
 
@@ -1117,22 +1124,24 @@ func (c *Client) WorkspaceSummary(ctx context.Context, session string) (*Workspa
 		return nil, err
 	}
 	req.Header = c.Headers(session, nil)
-	client, proxyAddr := c.clientFor(session)
+	client, lease := c.clientFor(session)
 	if client == nil {
 		return nil, ErrNoProxyExit
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		c.recordExit(proxyAddr, 0, err)
+		lease.Release()
+		c.recordExit(lease.Addr(), 0, err)
 		return nil, err
 	}
+	defer lease.Release()
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return nil, err
 	}
 	if resp.StatusCode != 200 {
-		c.recordExit(proxyAddr, resp.StatusCode, nil)
+		c.recordExit(lease.Addr(), resp.StatusCode, nil)
 		return nil, fmt.Errorf("/auth/points-summary HTTP %d", resp.StatusCode)
 	}
 	var env struct {
@@ -1140,14 +1149,14 @@ func (c *Client) WorkspaceSummary(ctx context.Context, session string) (*Workspa
 		Data    map[string]any `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
-		c.recordExit(proxyAddr, resp.StatusCode, nil)
+		c.recordExit(lease.Addr(), resp.StatusCode, nil)
 		return nil, err
 	}
 	if !env.Success || env.Data == nil {
-		c.recordExit(proxyAddr, resp.StatusCode, nil)
+		c.recordExit(lease.Addr(), resp.StatusCode, nil)
 		return nil, fmt.Errorf("/auth/points-summary 业务失败")
 	}
-	c.recordExit(proxyAddr, resp.StatusCode, nil)
+	c.recordExit(lease.Addr(), resp.StatusCode, nil)
 	wp := &WorkspacePoints{
 		Permanent: int64(num(env.Data["permanent"])),
 		Daily:     int64(num(env.Data["daily"])),
@@ -1180,22 +1189,24 @@ func (c *Client) DailyCheckIn(ctx context.Context, session, businessDate string)
 		return nil, err
 	}
 	req.Header = c.Headers(session, nil)
-	client, proxyAddr := c.clientFor(session)
+	client, lease := c.clientFor(session)
 	if client == nil {
 		return nil, ErrNoProxyExit
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		c.recordExit(proxyAddr, 0, err)
+		lease.Release()
+		c.recordExit(lease.Addr(), 0, err)
 		return nil, err
 	}
+	defer lease.Release()
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return nil, err
 	}
 	if resp.StatusCode != 200 {
-		c.recordExit(proxyAddr, resp.StatusCode, nil)
+		c.recordExit(lease.Addr(), resp.StatusCode, nil)
 		return nil, fmt.Errorf("/points/daily-check-in HTTP %d", resp.StatusCode)
 	}
 	var env struct {
@@ -1203,14 +1214,14 @@ func (c *Client) DailyCheckIn(ctx context.Context, session, businessDate string)
 		Data    map[string]any `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
-		c.recordExit(proxyAddr, resp.StatusCode, nil)
+		c.recordExit(lease.Addr(), resp.StatusCode, nil)
 		return nil, err
 	}
 	if !env.Success {
-		c.recordExit(proxyAddr, resp.StatusCode, nil)
+		c.recordExit(lease.Addr(), resp.StatusCode, nil)
 		return nil, fmt.Errorf("/points/daily-check-in 业务失败")
 	}
-	c.recordExit(proxyAddr, resp.StatusCode, nil)
+	c.recordExit(lease.Addr(), resp.StatusCode, nil)
 	ci, _ := env.Data["dailyCheckIn"].(map[string]any)
 	out := &WorkspaceDailyCheckIn{
 		Status:       str(ci["status"]),

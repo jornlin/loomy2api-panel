@@ -113,7 +113,7 @@ type ProxyPoolConfig struct {
 	Password string `json:"password"`
 	// DirectMaxConcurrency 原生直连容量：在飞并发低于该值时不取 IP。
 	DirectMaxConcurrency int `json:"direct_max_concurrency"`
-	// IPCapacityConcurrency 单个代理 IP 的并发承载能力（用于算需要几个 IP）。
+	// IPCapacityConcurrency 单个代理 IP 的并发槽位数（任何账号的请求都可占任意槽位）。
 	IPCapacityConcurrency int `json:"ip_capacity_concurrency"`
 	// MaxIPs 同时在线的最大 IP 数（0 = 不限制，受供应商配额兜底）。
 	MaxIPs int `json:"max_ips"`
@@ -123,23 +123,20 @@ type ProxyPoolConfig struct {
 	CheckIntervalSeconds int `json:"check_interval_seconds"`
 	// ProbeURL 本地验活探测地址（供应商无验活接口时兜底）；空 = 不探测。
 	ProbeURL string `json:"probe_url"`
-	// AccountsPerIP 账号—IP 固定分组（>0 启用稳定分组；0 = 按账号哈希直接选 IP）。
-	AccountsPerIP int `json:"accounts_per_ip"`
 	// FallbackDirect 代理全失效（无可用 IP）时是否回退原生直连；false = 返回 503。
 	FallbackDirect bool `json:"fallback_direct"`
 }
 
 // DefaultProxyPool 经济模式默认：低峰直连（≤10 并发），超阈值才取 IP，
-// 单 IP 按 18 并发估算，最多 8 个 IP，TTL 2h，每 60s 验活，40 号/IP。
+// 单 IP 15 个并发槽位，最多 8 个 IP，TTL 2h，每 60s 验活。
 func DefaultProxyPool() ProxyPoolConfig {
 	return ProxyPoolConfig{
 		Provider:              "kuaidaili",
 		DirectMaxConcurrency:  10,
-		IPCapacityConcurrency: 18,
+		IPCapacityConcurrency: 15,
 		MaxIPs:                8,
 		TTLSeconds:            7200,
 		CheckIntervalSeconds:  60,
-		AccountsPerIP:         40,
 		FallbackDirect:        true,
 	}
 }
@@ -537,7 +534,6 @@ func (c *Config) applyEnv() {
 		"LOOMY_PROXY_POOL_DIRECT_MAX":      func(c *Config, v string) { c.ProxyPool.DirectMaxConcurrency = int(coerce(float64(0), v).(float64)) },
 		"LOOMY_PROXY_POOL_IP_CAPACITY":     func(c *Config, v string) { c.ProxyPool.IPCapacityConcurrency = int(coerce(float64(0), v).(float64)) },
 		"LOOMY_PROXY_POOL_TTL_SECONDS":     func(c *Config, v string) { c.ProxyPool.TTLSeconds = int(coerce(float64(0), v).(float64)) },
-		"LOOMY_PROXY_POOL_ACCOUNTS_PER_IP": func(c *Config, v string) { c.ProxyPool.AccountsPerIP = int(coerce(float64(0), v).(float64)) },
 		"LOOMY_PROXY_POOL_FALLBACK_DIRECT": func(c *Config, v string) { c.ProxyPool.FallbackDirect = coerce(true, v).(bool) },
 	} {
 		if v, ok := os.LookupEnv(env); ok && v != "" {
@@ -717,16 +713,13 @@ func (c *Config) normalize() {
 		c.ProxyPool.DirectMaxConcurrency = 0
 	}
 	if c.ProxyPool.IPCapacityConcurrency <= 0 {
-		c.ProxyPool.IPCapacityConcurrency = 18
+		c.ProxyPool.IPCapacityConcurrency = 15
 	}
 	if c.ProxyPool.TTLSeconds <= 0 {
 		c.ProxyPool.TTLSeconds = 7200
 	}
 	if c.ProxyPool.MaxIPs < 0 {
 		c.ProxyPool.MaxIPs = 0
-	}
-	if c.ProxyPool.AccountsPerIP < 0 {
-		c.ProxyPool.AccountsPerIP = 0
 	}
 }
 
@@ -780,6 +773,10 @@ func (c *Config) Save(patch map[string]any) ([]string, error) {
 			continue
 		}
 		current[k] = v
+	}
+	// 已废弃的嵌套键：proxy_pool.accounts_per_ip（账号—IP 固定分组已改为并发槽位池）。
+	if pp, ok := current["proxy_pool"].(map[string]any); ok {
+		delete(pp, "accounts_per_ip")
 	}
 	// 失效键不落盘：旧版本面板可能整表回传，留着会一直误导。
 	for _, k := range DeprecatedKeys {

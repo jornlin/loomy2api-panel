@@ -30,7 +30,6 @@ func ProxyConfigOf(c *config.Config) proxy.Config {
 		TTLSeconds:            c.ProxyPool.TTLSeconds,
 		CheckIntervalSeconds:  c.ProxyPool.CheckIntervalSeconds,
 		ProbeURL:              c.ProxyPool.ProbeURL,
-		AccountsPerIP:         c.ProxyPool.AccountsPerIP,
 		FallbackDirect:        c.ProxyPool.FallbackDirect,
 	}
 }
@@ -75,6 +74,40 @@ func (p *Panel) proxyRefreshBalance(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "snapshot": p.proxyPool.Snapshot()})
+}
+
+// proxyRelease 人工释放 IP：POST /panel/api/proxy/release body={"addr":"1.2.3.4:5678"} 或 {"all":true}
+// 释放后立即不再分配（state=released），不自动补位（等下次按需扩容再取新 IP）。
+func (p *Panel) proxyRelease(w http.ResponseWriter, r *http.Request) {
+	if p.proxyPool == nil {
+		writeErr(w, http.StatusBadRequest, "代理池未启用")
+		return
+	}
+	var body struct {
+		Addr string `json:"addr"`
+		All  bool   `json:"all"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体解析失败: "+err.Error())
+		return
+	}
+	if body.All {
+		n := p.proxyPool.ReleaseAll()
+		p.Logf("代理池：人工释放全部活跃 IP（%d 个）", n)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "released": n, "snapshot": p.proxyPool.Snapshot()})
+		return
+	}
+	addr := strings.TrimSpace(body.Addr)
+	if addr == "" {
+		writeErr(w, http.StatusBadRequest, "缺少 addr（或传 all=true 释放全部）")
+		return
+	}
+	if !p.proxyPool.ReleaseIP(addr) {
+		writeErr(w, http.StatusNotFound, "未找到活跃 IP: "+addr)
+		return
+	}
+	p.Logf("代理池：人工释放 IP %s", addr)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "snapshot": p.proxyPool.Snapshot()})
 }
 

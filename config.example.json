@@ -53,15 +53,14 @@
     "username": "",
     "password": "",
     "direct_max_concurrency": 10,
-    "ip_capacity_concurrency": 18,
+    "ip_capacity_concurrency": 15,
     "max_ips": 8,
     "ttl_seconds": 7200,
     "check_interval_seconds": 60,
     "probe_url": "",
-    "accounts_per_ip": 40,
     "fallback_direct": true
   },
-  "_proxy_pool": "短效代理池（按需弹性）：低峰直连（并发 ≤ direct_max_concurrency），超出按 ip_capacity_concurrency 逐台取快代理私密代理 IP；账号按 accounts_per_ip 固定分组同组整批换 IP；TTL 用满不提前释放，到期按需补新；fallback_direct=true 无可用 IP 时回退直连，false 返回 503。provider 改动需重启，其余热生效",
+  "_proxy_pool": "短效代理池（按需弹性）：低峰直连（并发 ≤ direct_max_concurrency），超出按 ip_capacity_concurrency 逐台取快代理私密代理 IP；每个 IP 提供 ip_capacity_concurrency 个并发槽位（任何账号可占任意槽位，请求结束归还）；IP 在 TTL 生命周期内始终可用（失败/风控只统计不摘除），仅到期/验活确认失效/人工释放退出；fallback_direct=true 无空闲槽位时回退直连，false 返回 503。provider 改动需重启，其余热生效",
 
   "default_model": "deepseek-v4.1-flash-1214",
   "strip_model_prefix": true,

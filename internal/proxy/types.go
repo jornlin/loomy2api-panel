@@ -3,8 +3,13 @@
 // 设计目标（独立包，可直接迁移到其它项目）：
 //   - Provider：负责「取 IP / 验活 / 余额」的供应商适配（内置快代理私密代理实现）；
 //   - Pool：按需弹性获取 IP（并发超直连阈值才取、TTL 用满不主动释放、到期后按需补新、
-//     主动验活 + 请求失败被动摘除）、账号—IP 固定分组、详细生命周期日志与统计；
-//     无可用 IP 时返回 nil，由调用方自然走直连。
+//     主动验活）、**并发槽位池**（每个 IP 有 ip_capacity_concurrency 个并发槽位，任何
+//     账号的请求都可占任意槽位，请求结束归还）、详细生命周期日志与统计；
+//     无可用槽位时返回 nil，由调用方走直连或报 ErrNoProxyExit。
+//
+// 生命周期（IP 取到后）：
+//   - active：TTL 内始终可用，**不因请求失败/风控摘除**；
+//   - expired：TTL 到期；invalid：供应商验活确认失效；released：人工释放。
 package proxy
 
 import (
@@ -22,19 +27,20 @@ type ProxyIP struct {
 	// AcquiredAt/ExpiresAt 生命周期（本地时间；ExpiresAt 优先用供应商返回的真实到期时间）。
 	AcquiredAt time.Time `json:"acquired_at"`
 	ExpiresAt  time.Time `json:"expires_at"`
-	// State active | expired | invalid | suspicious
+	// State active | expired | invalid | released
 	State string `json:"state"`
-	// Group 绑定的账号组（见 Pool 分组逻辑）。
-	Group string `json:"group,omitempty"`
-	// Accounts 当前绑定到该 IP 的账号（用于面板展示/日志）。
-	Accounts []string `json:"accounts,omitempty"`
+	// InFlight 当前占用的并发槽位数（0..Capacity）。
+	InFlight int `json:"in_flight"`
+	// Capacity 该 IP 的并发槽位数（取到 IP 时按配置 ip_capacity_concurrency 写入）。
+	Capacity int `json:"capacity"`
+	// InFlightAccounts 当前占用槽位的账号 → 占用槽位数（动态，仅展示，不参与路由）。
+	InFlightAccounts map[string]int `json:"in_flight_accounts,omitempty"`
 	// 统计
 	Requests    int64     `json:"requests"`
 	Success     int64     `json:"success"`
 	Fail        int64     `json:"fail"`
 	Tokens      int64     `json:"tokens"`
 	RiskLocks   int64     `json:"risk_locks"`
-	ConsecFail  int       `json:"consec_fail"`
 	LastUsedAt  time.Time `json:"last_used_at,omitempty"`
 	LastCheckAt time.Time `json:"last_check_at,omitempty"`
 	Source      string    `json:"source,omitempty"`
@@ -71,34 +77,31 @@ type Config struct {
 	Enabled bool `json:"enabled"`
 	// DirectMaxConcurrency 原生直连容量：在飞并发低于该值时不取 IP。
 	DirectMaxConcurrency int `json:"direct_max_concurrency"`
-	// IPCapacityConcurrency 单个代理 IP 的并发承载能力（用于算需要几个 IP）。
+	// IPCapacityConcurrency 单个代理 IP 的并发槽位数（任何账号可占）。
 	IPCapacityConcurrency int `json:"ip_capacity_concurrency"`
 	// MaxIPs 同时在线的最大 IP 数（0 = 不限制，但供应商配额兜底）。
 	MaxIPs int `json:"max_ips"`
-	// TTLSeconds 单个 IP 预期寿命（未拿到真实到期时间时的兜底）；到期后淘汰，按需再取新 IP。
+	// TTLSeconds 单个 IP 预期寿命（未拿到真实到期时间的兜底）；到期后淘汰，按需再取新 IP。
 	TTLSeconds int `json:"ttl_seconds"`
 	// CheckIntervalSeconds 主动验活间隔（0 = 关闭主动验活）。
 	CheckIntervalSeconds int `json:"check_interval_seconds"`
 	// ProbeURL 本地验活探测地址（供应商无验活接口时兜底）；空 = 不探测。
 	ProbeURL string `json:"probe_url"`
-	// AccountsPerIP 账号—IP 固定分组开关（>0 启用稳定分组；0 = 按账号哈希直接选 IP）。
-	AccountsPerIP int `json:"accounts_per_ip"`
-	// FallbackDirect 代理全失效（无可用 IP）时是否回退原生直连。
+	// FallbackDirect 无可用槽位（或代理未启用）时是否回退原生直连。
 	// true（默认）= 保证请求可用；false = 宁可返回 503 也不走本机出口。
 	FallbackDirect bool `json:"fallback_direct"`
 }
 
 // DefaultConfig 经济模式默认：低峰直连（≤10 并发），超阈值才取 IP，
-// 单 IP 按 18 并发估算，最多 8 个 IP，TTL 2h，每 60s 验活，40 号/IP。
+// 单 IP 15 个并发槽位，最多 8 个 IP，TTL 2h，每 60s 验活。
 func DefaultConfig() Config {
 	return Config{
 		Enabled:               false,
 		DirectMaxConcurrency:  10,
-		IPCapacityConcurrency: 18,
+		IPCapacityConcurrency: 15,
 		MaxIPs:                8,
 		TTLSeconds:            7200,
 		CheckIntervalSeconds:  60,
-		AccountsPerIP:         40,
 		FallbackDirect:        true,
 	}
 }

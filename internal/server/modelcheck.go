@@ -374,10 +374,5 @@ func (h *Handler) modelGuard(acc *pool.Account, requested, served, kind, skey st
 			log.Printf("[quality] 账号 %s 回落率达到阈值，已自动暂停选号", acc.Name)
 		}
 	}
-	// 模型回落是上游风控降级信号（走了出口 IP 的请求）：通知代理池摘除该账号当前出口。
-	// 只记风险、不罚 IP 的「失败」计数——摘除后同组账号整组换新 IP。
-	if !global && acc != nil && h.Upstream != nil {
-		h.Upstream.NoteProxyRisk(acc.Session)
-	}
 	return true, global
 }

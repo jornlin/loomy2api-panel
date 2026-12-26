@@ -389,16 +389,17 @@ func (a *proxyAdapter) get() *proxy.Pool {
 	return a.pool
 }
 
-func (a *proxyAdapter) PickForAccount(uid string) *upstream.ProxyExit {
+func (a *proxyAdapter) Acquire(uid string) (*upstream.ProxyExit, func()) {
+	noop := func() {}
 	p := a.get()
 	if p == nil {
-		return nil
+		return nil, noop
 	}
-	ip := p.PickForAccount(uid)
+	ip, release := p.Acquire(uid)
 	if ip == nil {
-		return nil
+		return nil, release
 	}
-	return &upstream.ProxyExit{Addr: ip.Addr, Username: ip.Username, Password: ip.Password}
+	return &upstream.ProxyExit{Addr: ip.Addr, Username: ip.Username, Password: ip.Password}, release
 }
 
 func (a *proxyAdapter) FallbackAllowed() bool {

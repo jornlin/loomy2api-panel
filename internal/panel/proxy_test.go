@@ -141,13 +141,12 @@ func TestProxyConfigOf(t *testing.T) {
 	c.ProxyPool.TTLSeconds = 3600
 	c.ProxyPool.CheckIntervalSeconds = 30
 	c.ProxyPool.ProbeURL = "https://probe.example/x"
-	c.ProxyPool.AccountsPerIP = 20
 	c.ProxyPool.FallbackDirect = false
 
 	pc := ProxyConfigOf(c)
 	if !pc.Enabled || pc.DirectMaxConcurrency != 7 || pc.IPCapacityConcurrency != 12 ||
 		pc.MaxIPs != 5 || pc.TTLSeconds != 3600 || pc.CheckIntervalSeconds != 30 ||
-		pc.ProbeURL != "https://probe.example/x" || pc.AccountsPerIP != 20 || pc.FallbackDirect {
+		pc.ProbeURL != "https://probe.example/x" || pc.FallbackDirect {
 		t.Errorf("映射不对: %+v", pc)
 	}
 }
@@ -204,7 +203,7 @@ func TestFrontendHasProxyView(t *testing.T) {
 	w = httptest.NewRecorder()
 	pl.ServeHTTP(w, req)
 	js := w.Body.String()
-	for _, want := range []string{"loadProxy", "proxy/status", "proxy/events", "proxy/balance", "proxy_pool"} {
+	for _, want := range []string{"loadProxy", "proxy/status", "proxy/events", "proxy/balance", "proxy/release", "proxy_pool"} {
 		if !strings.Contains(js, want) {
 			t.Errorf("app.js 缺少 %s", want)
 		}
@@ -272,5 +271,64 @@ func TestSaveConfigPartialProxyPoolKeepsOtherFields(t *testing.T) {
 	}
 	if pl.cfg.ProxyPool.Provider != "none" {
 		t.Errorf("provider 应更新为 none，实际 %q", pl.cfg.ProxyPool.Provider)
+	}
+}
+
+// TestProxyReleaseAPI 人工释放单个 IP / 全部活跃 IP。
+func TestProxyReleaseAPI(t *testing.T) {
+	pl, _ := newTestPanel(t)
+	cfg := proxy.DefaultConfig()
+	cfg.Enabled = true
+	cfg.DirectMaxConcurrency = 0
+	cfg.IPCapacityConcurrency = 2
+	pool := proxy.NewPool(cfg, &fakeProxyProvider{}, "", "")
+	defer pool.Close()
+	pl.SetProxyPool(pool, nil)
+
+	// 触发扩容拿一个活跃 IP（异步）。
+	pool.BeginRequest()
+	defer pool.EndRequest(0)
+	waitIP := func() string {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			snap := pool.Snapshot()
+			if ips, _ := snap["ips"].([]*proxy.ProxyIP); len(ips) > 0 {
+				return ips[0].Addr
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return ""
+	}
+	addr := waitIP()
+	if addr == "" {
+		t.Fatal("等待扩容拿 IP 超时")
+	}
+
+	// 释放单个
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/panel/api/proxy/release", strings.NewReader(`{"addr":"`+addr+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	pl.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("释放码 %d: %s", w.Code, w.Body.String())
+	}
+	if ips, _ := pool.Snapshot()["ips"].([]*proxy.ProxyIP); len(ips) != 0 {
+		t.Fatalf("释放后应无活跃 IP，得到 %d", len(ips))
+	}
+	// 再释放同一个 → 404
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/panel/api/proxy/release", strings.NewReader(`{"addr":"`+addr+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	pl.ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("重复释放应 404，得到 %d", w.Code)
+	}
+	// 缺 addr 且 all=false → 400
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/panel/api/proxy/release", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	pl.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("缺 addr 应 400，得到 %d", w.Code)
 	}
 }

@@ -150,6 +150,9 @@ func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
 		r.Body = http.MaxBytesReader(w, r.Body, 256<<20)
 		// 给请求挂换号重试轨迹（请求记录里展示 attempts / trail）。
 		r, trace := withAttemptTrace(r)
+		// 代理出口地址记录槽：upstream.Do 选出口后写入（直连写空），record() 用它把
+		// token 归到实际出口、并写进 usage.Record.Proxy。
+		r = r.WithContext(upstream.WithProxyAddr(r.Context(), &trace.proxyAddr))
 		// 代理池按需扩容采样：请求开始/结束（并发判据；token 只作面板统计，不参与扩容判定）。
 		// EndRequest 读本次请求累计的 usage token（fillAttemptTraceT 里累进 trace.tokens）。
 		if h.ProxyPool != nil && isGatewayPath(r.URL.Path) {
@@ -1829,10 +1832,10 @@ func (h *Handler) record(r usage.Record) {
 	if h.Ledger != nil {
 		h.Ledger.Record(r)
 	}
-	// 代理池 token 统计：Do 里已按状态记过成功（Requests/Success），这里补记本次
-	// 成功请求的 usage token（只在成功记录上补，失败不补）。
-	if r.Status == http.StatusOK && r.Account != "" && h.Upstream != nil {
-		h.Upstream.NoteProxySuccessUID(r.Account, r.Prompt+r.Completion)
+	// 代理池 token 统计：Do 里已按状态记过成功（Requests/Success），这里按本次实际
+	// 出口地址补记 usage token（只在成功记录上补，失败不补）。
+	if r.Status == http.StatusOK && r.Proxy != "" && h.Upstream != nil {
+		h.Upstream.NoteProxySuccessAddr(r.Proxy, r.Prompt+r.Completion)
 	}
 }
 
@@ -1850,6 +1853,9 @@ func fillAttemptTraceT(t *attemptTrace, r *usage.Record) {
 	}
 	// 本次请求累计 usage token（代理池吞吐统计用；withAuth 的 EndRequest 读它）。
 	t.addTokens(r.Prompt + r.Completion)
+	if t.proxyAddr != "" {
+		r.Proxy = t.proxyAddr
+	}
 	attempts, trail := t.snapshot()
 	if attempts == 0 {
 		return

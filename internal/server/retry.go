@@ -341,6 +341,9 @@ type attemptTrace struct {
 	// tokens 本次请求累计的 usage token（prompt+completion），代理池 EndRequest 用；
 	// atomic 是因为成功路径可能并发写（嵌套路径/探活）。
 	tokens atomic.Int64
+	// proxyAddr 本次请求实际使用的代理出口地址（upstream.Do 通过 ctx 记录槽写入；
+	// 直连为空）。同一请求多次 Do（换号重试）以最后一次为准。
+	proxyAddr string
 }
 
 // addTokens 累加本次请求的 usage token（代理池吞吐统计用）。

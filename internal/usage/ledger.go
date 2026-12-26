@@ -59,6 +59,9 @@ type Record struct {
 	// 非流式路径可读；流式早断通常还没产生 usage，记 0）。
 	WastedPoints int64 `json:"wasted_points,omitempty"`
 
+	// Proxy 本次请求实际使用的代理出口地址（空 = 直连；记录的是最后一次出站）。
+	Proxy string `json:"proxy,omitempty"`
+
 	// Attempts 本次请求实际尝试过的账号次数（换号重试记录）；Trail 是逐次尝试轨迹。
 	Attempts int       `json:"attempts,omitempty"`
 	Trail    []Attempt `json:"trail,omitempty"`

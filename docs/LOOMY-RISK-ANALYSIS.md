@@ -204,7 +204,7 @@
 1. **控频 / 控并发**：
    - 非交互的批量任务（MCP/定时/后台 agent）白天 10:00–23:00 是上游 429 高发区，建议把重试/并发都降下来：例如单号在途 ≤1（已默认）、全池并发上限随 429 比率动态降速、夜间再释放。
    - 面板/脚本不要对 `/points/balance`、`/user/identity`、`/onboarding` 高频轮询；当前 30 分钟刷新可降到 60 分钟（247 号 × 2 次/小时 ≈ 8 次/分钟，远低于社区被风控的 960 次/天）。
-2. **分散出口 IP**：247 个账号从同一出口 IP 高并发访问是最显眼的关联信号；网关已落地**短效代理池**（`config.proxy_pool`，按账号固定分组走不同出口，见 `docs/PROXY-POOL.md`），另有账号级 `Account.Proxy` 与全局 `config.proxy` 兜底。注意 proxy 质量（不要把账号池和主机共享 IP 用来访问）。
+2. **分散出口 IP**：247 个账号从同一出口 IP 高并发访问是最显眼的关联信号；网关已落地**短效代理池**（`config.proxy_pool`，IP 并发槽位池：每 IP 15 个并发槽位、任何账号可占任意槽位，见 `docs/PROXY-POOL.md`），另有账号级 `Account.Proxy` 与全局 `config.proxy` 兜底。注意 proxy 质量（不要把账号池和主机共享 IP 用来访问）。
 3. **每号一设备身份**：保持每号独立 `campus_device_id` + 可选的每号固定伪 `X-Loomy-Device-ID`（不读本机真机 id）；避免多个号共用同一设备指纹。
 4. **避免「伪装官方」和「全自动批量」同时出现**：若请求头看起来像 2.0.2 原生但行为是每 0.2 秒数百次脚本、无真实对话节奏，反而更易被标记；保留合理节奏（请求间隔、失败退避、随机抖动）。
 5. **积分查询/签到**：只在必要时刷新额度，`points-summary`/`daily-check-in` 一天一次即可；不要为每个账号高频轮询 `/points/*`。
@@ -228,7 +228,7 @@
 | P0 | 上游繁忙 429「账号×模型」级**递增退避阶梯**（`busy_ladder`，默认开）：15s→30s→1m→3m→5m→10m→15m→30m→1h→3h→6h→12h，成功清零；到期半开探测（同号同模型只放 1 并发）；全池退避时请求等待最早恢复（`NextBusyRecovery`） | ✅ 已完成 | 低 |
 | P1 | 全池级 busy 动态降速闸（`poolgate.go`：按模型 60s 窗口统计「上游不健康」占比 = 429 繁忙 + 5xx/传输故障 ÷ (429+5xx+200成功)，skip 样本不计入；健康不限并发；偏高半速；很高最低速 + 平滑放行；`/metrics` 暴露 `loomy2api_pool_busy_ratio` 等；面板保存配置热同步） | ✅ 已完成 | 低 |
 | P1 | 配置对齐原生：`X-Loomy-Client` 默认 2.0.2；新增 `legacy_headers`（默认 false，不再发 `token` / `loomy-version`）；`headerExtras` 默认补 `X-Loomy-Request-Purpose: chat.message`、`ChatId`/`MsgId`/`TurnId`；不发送本机真实 device-id | ✅ 已完成 | 低（可回滚） |
-| P2 | 出口 IP 分散：短效代理池（`proxy_pool`，按账号固定分组 + 账号级 `Account.Proxy` + 全局 `proxy` 兜底，见 `docs/PROXY-POOL.md`） | ✅ 已完成（默认关闭，`enabled=false`） | 中（代理质量） |
+| P2 | 出口 IP 分散：短效代理池（`proxy_pool`，并发槽位池 + 账号级 `Account.Proxy` + 全局 `proxy` 兜底，见 `docs/PROXY-POOL.md`） | ✅ 已完成（默认关闭，`enabled=false`） | 中（代理质量） |
 | P2 | 额度查询降频（默认保持 30 分钟，可调到 60）；发现 401/100002/模型降级自动停号 | 待按部署环境配置 | 中 |
 | P3 | 关于「官方客户端本地桥接」只做研究，不建议上线 | — | 高 |
 

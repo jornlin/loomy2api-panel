@@ -60,7 +60,7 @@ git push origin main
 | feat(server) | 模型一致性守卫：回包 model 被上游偷换就丢弃/换号/记账 |
 | feat(pool) | 上游繁忙 429 改为「账号×模型」级递增退避阶梯 + 全池繁忙动态降速闸（`poolgate.go`） |
 | feat(protocol) | 请求头对齐 Loomy 2.0.2 原生（默认不发 `token`/`loomy-version`）；每日积分接入 2.0 `points-summary` + `daily-check-in` 自动领取 |
-| feat(proxy) | 短效代理池（`proxy_pool`）：按账号固定分组走不同出口 IP；账号级 `Account.Proxy` 与全局 `proxy` 兜底。见 [docs/PROXY-POOL.md](docs/PROXY-POOL.md) |
+| feat(proxy) | 短效代理池（`proxy_pool`）：IP 并发槽位池（每 IP 15 个并发槽位，任何账号可占任意槽位）；账号级 `Account.Proxy` 与全局 `proxy` 兜底。见 [docs/PROXY-POOL.md](docs/PROXY-POOL.md) |
 
 全部改动均有回归测试，`go build ./...` / `go vet ./...` / `go test ./...` 通过。
 
@@ -92,7 +92,7 @@ Loomy2API 是一个自托管的 **反向代理网关**，把讯飞 Loomy（`loom
 | 🆓 **模型限免识别** | 上游没有结构化倍率字段，倍率与「限时免费」都写在展示名里 → 网关解析出限免标记，面板出「限免」标签与排序 |
 | 🖼️ **图像模型分道** | `type=image` 的模型只能走 `/v1/images/generations`，网关在对话端点直接 400 指路，不让请求白烧上游、连带把账号打进 404 短冷却 |
 | 🔄 **多账号池** | 余额加权 + 成本分层 + 加权随机选号，Top-5 短名单 + 防惊群；每日赠送额度优先花，长期积分垫后 |
-| 🧭 **短效代理池** | 按账号固定分组走不同出口 IP（快代理私密代理，按需弹性：低峰直连、并发超阈值才取 IP），打断「多账号同出口」的风控聚类；账号级 `Account.Proxy` 与全局 `proxy` 兜底，详见 [docs/PROXY-POOL.md](docs/PROXY-POOL.md) |
+| 🧭 **短效代理池** | IP 并发槽位池（每 IP 15 个并发槽位，任何账号可占任意槽位，请求结束归还；快代理私密代理，按需弹性：低峰直连、并发超阈值才取 IP）；IP 在 TTL 生命周期内始终可用（失败/风控只统计不摘除，仅到期/验活确认失效/人工释放退出）；账号级 `Account.Proxy` 与全局 `proxy` 兜底，详见 [docs/PROXY-POOL.md](docs/PROXY-POOL.md) |
 | 🛡️ **熔断与冷却** | 429 软冷却指数退避、429「模型服务当前繁忙」按「账号×模型」级**递增退避阶梯**（15s→30s→1m→3m→5m→10m→15m→30m→1h→3h→6h→12h，成功清零，到期半开探测；不罚整号）、404 短冷却、额度耗尽硬冷却到次日 00:00、连败熔断（上游 5xx 为全局故障不罚号，计入降速闸）、单号在途租约 |
 | 🧲 **会话粘性** | 同一会话尽量绑定同一账号，TTL 滚动续期，失败自动解绑 |
 | ⚡ **双协议** | OpenAI `chat_completions` + `responses`，Anthropic `messages`（流式、工具调用、**图片输入**） |
@@ -206,6 +206,7 @@ curl http://127.0.0.1:17890/v1/responses \
 | GET | `/panel/api/proxy/status` | — | 代理池运行快照（活跃 IP / 并发 / 统计；`enabled` 反映是否运行） |
 | POST | `/panel/api/proxy/balance` | — | 立即刷新供应商余额 / 剩余提取量 |
 | GET | `/panel/api/proxy/events?lines=200` | — | 代理 IP 生命周期日志尾部 |
+| POST | `/panel/api/proxy/release` | — | 人工释放 IP（`{"addr":"..."}` 或 `{"all":true}`） |
 
 鉴权同时接受 `Authorization: Bearer <key>` 与 `x-api-key: <key>`。
 
@@ -249,24 +250,23 @@ curl http://127.0.0.1:17890/v1/responses \
 | `legacy_headers` | `false` | 是否发 1.x 遗留头（`token` 双写 + `loomy-version`）。默认 false：对齐 2.0.x 原生（只发 Authorization Bearer）；true 回退旧行为 |
 | `x_loomy_client` | `loomy-desktop/2.0.2` | 对齐当前 Loomy 桌面客户端版本；空 = 不发。不要填本机 `~/.loomy` 的真实 device-id |
 | `proxy` | `""` | 全局出口代理（旧字段，保留键兼容）；账号级 `proxy` 可单独覆盖 |
-| `proxy_pool` | 见下 | 短效代理池（按需弹性）：低峰直连、并发超阈值才取快代理私密代理 IP；账号按 `accounts_per_ip` 固定分组同组整批换 IP。详见 [docs/PROXY-POOL.md](docs/PROXY-POOL.md) |
+| `proxy_pool` | 见下 | 短效代理池（按需弹性）：低峰直连、并发超阈值才取快代理私密代理 IP；IP 并发槽位池（任何账号可占任意槽位），生命周期内始终可用。详见 [docs/PROXY-POOL.md](docs/PROXY-POOL.md) |
 | `proxy_pool.enabled` | `false` | 代理池开关；关闭时全部请求走原生直连 |
 | `proxy_pool.provider` | `kuaidaili` | 供应商：`kuaidaili`（快代理私密代理）\| `none`；**改动需重启** |
 | `proxy_pool.secret_id` / `secret_key` | `""` | 快代理 API 凭据（控制台 → API 安全）；面板回显脱敏 |
 | `proxy_pool.order_id` | `""` | 快代理旧版 orderid 接口才需要；新版凭据接口留空 |
 | `proxy_pool.username` / `password` | `""` | 代理鉴权用户名/密码；留空自动从快代理获取 |
 | `proxy_pool.direct_max_concurrency` | `10` | 原生直连容量：在飞并发 ≤ 该值时全部直连、不取 IP |
-| `proxy_pool.ip_capacity_concurrency` | `18` | 单个代理 IP 的并发承载能力（用于算需要几个 IP） |
+| `proxy_pool.ip_capacity_concurrency` | `15` | 单个代理 IP 的并发槽位数（任何账号的请求都可占任意槽位） |
 | `proxy_pool.max_ips` | `8` | 同时在线的最大 IP 数（0 = 不限） |
-| `proxy_pool.ttl_seconds` | `7200` | 单个 IP 预期寿命（未拿到真实到期时间的兜底）；到期淘汰后按需补新 |
+| `proxy_pool.ttl_seconds` | `7200` | 单个 IP 预期寿命（未拿到真实到期时间的兜底）；到期淘汰后按需补新。生命周期内不因失败/风控摘除 |
 | `proxy_pool.check_interval_seconds` | `60` | 主动验活间隔（0 = 关闭） |
 | `proxy_pool.probe_url` | `""` | 本地验活探测地址（供应商无验活接口时兜底）；空 = 不探测 |
-| `proxy_pool.accounts_per_ip` | `40` | 账号—IP 固定分组（0 = 按账号哈希直接选 IP） |
-| `proxy_pool.fallback_direct` | `true` | 代理全失效（无可用 IP）时是否回退原生直连；`false` = 返回 503 |
+| `proxy_pool.fallback_direct` | `true` | 无空闲槽位（或代理未启用）时是否回退原生直连；`false` = 返回 503 |
 
 代理池的每个字段也可用环境变量覆盖：`LOOMY_PROXY_POOL_ENABLED` / `_PROVIDER` /
 `_SECRET_ID` / `_SECRET_KEY` / `_USERNAME` / `_PASSWORD` / `_MAX_IPS` / `_DIRECT_MAX` /
-`_IP_CAPACITY` / `_TTL_SECONDS` / `_ACCOUNTS_PER_IP` / `_FALLBACK_DIRECT`。
+`_IP_CAPACITY` / `_TTL_SECONDS` / `_FALLBACK_DIRECT`。
 
 面板里改配置会区分**热生效**与**需重启**：`listen` / `auth_dir` / `state_file` /
 `upstream` / `account_base` / `workspace_base` / `proxy_pool.provider`
@@ -279,7 +279,7 @@ cmd/server/           入口：配置 → 账号池 → 上游客户端 → 网�
 internal/
   account/            账号服务客户端：HMAC-SHA1 签名、RSA 加密、登录
   upstream/           模型网关客户端（含必需头与 camelCase 坑；proxy.go 按账号选出口）
-  proxy/              短效代理 IP 池：按需弹性扩容 / 账号—IP 分组 / 快代理适配
+  proxy/              短效代理 IP 池：按需弹性扩容 / 并发槽位池 / 快代理适配
   pool/               账号池：选号 / 冷却 / 熔断 / 粘性 / 在途 / 持久化
   bridge/             Anthropic ↔ OpenAI、Responses ↔ OpenAI 翻译（图片保真见 chatcontent.go）
   server/             HTTP 网关：入站解析、换号重试、SSE 转发/聚合

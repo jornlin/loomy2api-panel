@@ -18,10 +18,10 @@ func TestProxyPoolDefaults(t *testing.T) {
 	if pp.Provider != "kuaidaili" {
 		t.Errorf("默认 provider = %q", pp.Provider)
 	}
-	if pp.DirectMaxConcurrency != 10 || pp.IPCapacityConcurrency != 18 || pp.MaxIPs != 8 {
+	if pp.DirectMaxConcurrency != 10 || pp.IPCapacityConcurrency != 15 || pp.MaxIPs != 8 {
 		t.Errorf("容量默认不对: %+v", pp)
 	}
-	if pp.TTLSeconds != 7200 || pp.CheckIntervalSeconds != 60 || pp.AccountsPerIP != 40 {
+	if pp.TTLSeconds != 7200 || pp.CheckIntervalSeconds != 60 {
 		t.Errorf("生命周期默认不对: %+v", pp)
 	}
 	if !pp.FallbackDirect {
@@ -37,7 +37,6 @@ func TestProxyPoolNormalize(t *testing.T) {
 	c.ProxyPool.IPCapacityConcurrency = 0
 	c.ProxyPool.TTLSeconds = -1
 	c.ProxyPool.MaxIPs = -2
-	c.ProxyPool.AccountsPerIP = -3
 	c.normalize()
 	pp := c.ProxyPool
 	if pp.Provider != "kuaidaili" {
@@ -46,14 +45,14 @@ func TestProxyPoolNormalize(t *testing.T) {
 	if pp.DirectMaxConcurrency != 0 {
 		t.Errorf("负直连容量应夹成 0，实际 %d", pp.DirectMaxConcurrency)
 	}
-	if pp.IPCapacityConcurrency != 18 {
-		t.Errorf("单 IP 承载应回落 18，实际 %d", pp.IPCapacityConcurrency)
+	if pp.IPCapacityConcurrency != 15 {
+		t.Errorf("单 IP 并发槽位应回落 15，实际 %d", pp.IPCapacityConcurrency)
 	}
 	if pp.TTLSeconds != 7200 {
 		t.Errorf("TTL 应回落 7200，实际 %d", pp.TTLSeconds)
 	}
-	if pp.MaxIPs != 0 || pp.AccountsPerIP != 0 {
-		t.Errorf("负数应夹成 0: max=%d acc=%d", pp.MaxIPs, pp.AccountsPerIP)
+	if pp.MaxIPs != 0 {
+		t.Errorf("负数应夹成 0: max=%d", pp.MaxIPs)
 	}
 }
 
@@ -172,7 +171,7 @@ func TestProxyPoolJSONRoundTrip(t *testing.T) {
 		`"enabled"`, `"provider"`, `"secret_id"`, `"secret_key"`, `"order_id"`,
 		`"username"`, `"password"`, `"direct_max_concurrency"`, `"ip_capacity_concurrency"`,
 		`"max_ips"`, `"ttl_seconds"`, `"check_interval_seconds"`, `"probe_url"`,
-		`"accounts_per_ip"`, `"fallback_direct"`,
+		`"fallback_direct"`,
 	} {
 		if !strings.Contains(s, key) {
 			t.Errorf("缺少 JSON 键 %s（源实现同名）", key)

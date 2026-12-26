@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -148,7 +149,7 @@ func TestPoolAcquireCheckAndReap(t *testing.T) {
 	if st.TotalAcq == 0 {
 		t.Fatal("TotalAcq 应为正")
 	}
-	// 取一个活跃 IP，模拟风控摘除
+	// 取一个活跃 IP：风控只统计、不摘除（IP 在 TTL 生命周期内始终可用）
 	p.mu.Lock()
 	addr := ""
 	for _, ip := range p.ips {
@@ -160,8 +161,11 @@ func TestPoolAcquireCheckAndReap(t *testing.T) {
 	p.mu.Unlock()
 	p.RecordRisk(addr)
 	p.mu.Lock()
-	if p.byAddr[addr].State != "suspicious" {
-		t.Fatalf("风控后应摘除，状态 %s", p.byAddr[addr].State)
+	if p.byAddr[addr].State != "active" {
+		t.Fatalf("风控只统计不应摘除，状态 %s", p.byAddr[addr].State)
+	}
+	if p.byAddr[addr].RiskLocks != 1 {
+		t.Fatalf("风控计数应为 1，得到 %d", p.byAddr[addr].RiskLocks)
 	}
 	p.mu.Unlock()
 }
@@ -286,14 +290,14 @@ func TestLifecycleLog(t *testing.T) {
 	p.mu.Lock()
 	addr := p.ips[0].Addr
 	p.mu.Unlock()
-	p.RecordRisk(addr)
+	p.ReleaseIP(addr)
 	raw, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatalf("日志未写: %v", err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
 	if len(lines) < 2 {
-		t.Fatalf("应记录 acquire 与 risk 两条事件，得到: %s", raw)
+		t.Fatalf("应记录 acquire 与 release 两条事件，得到: %s", raw)
 	}
 	var first, ev map[string]any
 	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
@@ -305,12 +309,12 @@ func TestLifecycleLog(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &ev); err != nil {
 		t.Fatalf("日志不是 JSON: %v %s", err, raw)
 	}
-	if ev["event"] != "risk" || ev["addr"] != addr {
+	if ev["event"] != "release" || ev["addr"] != addr {
 		t.Fatalf("日志内容不对: %v", ev)
 	}
 }
 
-// 代理全失效时是否允许回退直连由 fallback_direct 决定。
+// 代理全失效时是否允许回退直连由 fallback_direct 决定；未启用时始终允许回退。
 func TestFallbackAllowed(t *testing.T) {
 	p := newTestPool(t, DefaultConfig(), nil)
 	if !p.FallbackAllowed() {
@@ -323,32 +327,232 @@ func TestFallbackAllowed(t *testing.T) {
 	if p.FallbackAllowed() {
 		t.Fatal("fallback_direct=false 时不应允许回退")
 	}
-	if ip := p.PickForAccount("u-1"); ip != nil {
+	if ip, release := p.Acquire("u-1"); ip != nil {
 		t.Fatalf("无活跃 IP 应返回 nil，得到 %v", ip)
+	} else {
+		release()
+	}
+	// enabled=false 时即使 fallback_direct=false 也应允许直连（修正边界）。
+	cfg.Enabled = false
+	p.ApplyConfig(cfg)
+	if !p.FallbackAllowed() {
+		t.Fatal("代理池未启用时应允许直连")
 	}
 }
 
-// 账号分组：同账号多次选择返回同一 IP；不同组可不同。
-func TestPickForAccountStable(t *testing.T) {
+// 并发槽位池：每 IP 有 Capacity 个槽位，Acquire 选最少占用者，Release 归还；
+// 槽位满返回 nil（回退直连）；不按账号绑定。
+func TestAcquireSlotPool(t *testing.T) {
 	p := newTestPool(t, DefaultConfig(), nil)
 	p.mu.Lock()
 	now := time.Now()
 	p.ips = []*ProxyIP{
-		{Addr: "a:1", State: "active", ExpiresAt: now.Add(time.Hour), Username: "u", Password: "p"},
-		{Addr: "b:2", State: "active", ExpiresAt: now.Add(time.Hour), Username: "u", Password: "p"},
+		{Addr: "a:1", State: "active", ExpiresAt: now.Add(time.Hour), Capacity: 2},
+		{Addr: "b:2", State: "active", ExpiresAt: now.Add(time.Hour), Capacity: 2},
 	}
 	p.byAddr["a:1"] = p.ips[0]
 	p.byAddr["b:2"] = p.ips[1]
 	p.cfg.Enabled = true
-	p.cfg.AccountsPerIP = 40
+	p.cfg.IPCapacityConcurrency = 2
 	p.mu.Unlock()
-	first := p.PickForAccount("u-1")
-	if first == nil {
-		t.Fatal("应选中一个 IP")
+
+	// 第 1 个：两个都空，按 addr 字典序选 a:1
+	ip1, rel1 := p.Acquire("u-1")
+	if ip1 == nil || ip1.Addr != "a:1" {
+		t.Fatalf("首次应选 a:1，得到 %v", ip1)
 	}
-	for i := 0; i < 10; i++ {
-		if got := p.PickForAccount("u-1"); got == nil || got.Addr != first.Addr {
-			t.Fatalf("同账号应固定同一 IP: %v vs %v", got, first)
+	// 第 2 个：b:2 占用更少 → 选 b:2（负载均衡）
+	ip2, rel2 := p.Acquire("u-2")
+	if ip2 == nil || ip2.Addr != "b:2" {
+		t.Fatalf("应选占用更少的 b:2，得到 %v", ip2)
+	}
+	// 第 3 个：a 与 b 都 1/2 → 按 addr 选 a:1
+	ip3, rel3 := p.Acquire("u-3")
+	if ip3 == nil || ip3.Addr != "a:1" {
+		t.Fatalf("应选 a:1，得到 %v", ip3)
+	}
+	// 第 4 个：b:2 占 1/2 → 选 b:2
+	ip4, rel4 := p.Acquire("u-4")
+	if ip4 == nil || ip4.Addr != "b:2" {
+		t.Fatalf("应选 b:2，得到 %v", ip4)
+	}
+	// 第 5 个：两个都满（2/2）→ nil
+	ip5, rel5 := p.Acquire("u-5")
+	if ip5 != nil {
+		t.Fatalf("槽位满应返回 nil，得到 %v", ip5)
+	}
+	rel5()
+	// 归还一个 a:1 槽位 → 又能拿到 a:1
+	rel1()
+	ip6, rel6 := p.Acquire("u-6")
+	if ip6 == nil || ip6.Addr != "a:1" {
+		t.Fatalf("归还后应能再选到 a:1，得到 %v", ip6)
+	}
+	// release 幂等：重复调用不把 InFlight 减成负数
+	rel1()
+	p.mu.Lock()
+	inflight := p.byAddr["a:1"].InFlight
+	p.mu.Unlock()
+	if inflight != 2 {
+		t.Fatalf("a:1 InFlight 应为 2（3 占 - 1 归还 + 1 再占 - 重复归还忽略），得到 %d", inflight)
+	}
+	rel2()
+	rel3()
+	rel4()
+	rel6()
+	p.mu.Lock()
+	for _, ip := range p.ips {
+		if ip.InFlight != 0 {
+			t.Errorf("%s 归还后 InFlight 应为 0，得到 %d", ip.Addr, ip.InFlight)
+		}
+	}
+	p.mu.Unlock()
+}
+
+// 连续失败 / 风控不摘除 IP（只统计）。
+func TestRecordFailureAndRiskDoNotRetire(t *testing.T) {
+	p := newTestPool(t, DefaultConfig(), nil)
+	p.mu.Lock()
+	ip := &ProxyIP{Addr: "a:1", State: "active", ExpiresAt: time.Now().Add(time.Hour), Capacity: 2}
+	p.ips = []*ProxyIP{ip}
+	p.byAddr["a:1"] = ip
+	p.cfg.Enabled = true
+	p.mu.Unlock()
+	for i := 0; i < 5; i++ {
+		p.RecordFailure("a:1", context.DeadlineExceeded)
+		p.RecordRisk("a:1")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if ip.State != "active" {
+		t.Fatalf("失败/风控后 IP 应仍 active，得到 %s", ip.State)
+	}
+	if ip.Fail != 5 || ip.RiskLocks != 5 {
+		t.Fatalf("统计应为 5/5，得到 %d/%d", ip.Fail, ip.RiskLocks)
+	}
+	if p.stats.TotalFail != 5 || p.stats.TotalRisk != 5 {
+		t.Fatalf("总统计应为 5/5，得到 %d/%d", p.stats.TotalFail, p.stats.TotalRisk)
+	}
+}
+
+// 人工释放：ReleaseIP 后不再被 Acquire 选中；ReleaseAll 释放全部。
+func TestReleaseIP(t *testing.T) {
+	p := newTestPool(t, DefaultConfig(), nil)
+	p.mu.Lock()
+	now := time.Now()
+	p.ips = []*ProxyIP{
+		{Addr: "a:1", State: "active", ExpiresAt: now.Add(time.Hour), Capacity: 1},
+		{Addr: "b:2", State: "active", ExpiresAt: now.Add(time.Hour), Capacity: 1},
+	}
+	p.byAddr["a:1"] = p.ips[0]
+	p.byAddr["b:2"] = p.ips[1]
+	p.cfg.Enabled = true
+	p.cfg.IPCapacityConcurrency = 1
+	p.mu.Unlock()
+
+	if !p.ReleaseIP("a:1") {
+		t.Fatal("ReleaseIP 应返回 true")
+	}
+	if p.ReleaseIP("a:1") {
+		t.Fatal("重复释放应返回 false")
+	}
+	// 释放后 a:1 不再被选中
+	ip, rel := p.Acquire("u-1")
+	if ip == nil || ip.Addr != "b:2" {
+		t.Fatalf("释放 a:1 后应只选 b:2，得到 %v", ip)
+	}
+	rel()
+	// 释放全部
+	if n := p.ReleaseAll(); n != 1 {
+		t.Fatalf("ReleaseAll 应释放 1 个，得到 %d", n)
+	}
+	if ip, rel := p.Acquire("u-2"); ip != nil {
+		t.Fatalf("全部释放后应无可用 IP，得到 %v", ip)
+	} else {
+		rel()
+	}
+	p.mu.Lock()
+	for _, x := range p.ips {
+		if x.State != "released" {
+			t.Errorf("%s 状态应为 released，得到 %s", x.Addr, x.State)
+		}
+	}
+	p.mu.Unlock()
+}
+
+// 旧状态文件里的 suspicious（连续失败/风控摘除）加载时恢复为 active（TTL 内继续可用），
+// 重启后在飞槽位清零。
+func TestLoadMigratesSuspiciousAndResetsInFlight(t *testing.T) {
+	dir := t.TempDir()
+	stateFp := dir + "/proxy.json"
+	now := time.Now()
+	sf := map[string]any{
+		"ips": []map[string]any{
+			{"addr": "a:1", "state": "suspicious", "expires_at": now.Add(time.Hour), "in_flight": 3},
+			{"addr": "b:2", "state": "active", "expires_at": now.Add(-time.Hour), "in_flight": 1},
+		},
+	}
+	raw, _ := json.Marshal(sf)
+	if err := os.WriteFile(stateFp, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := NewPool(DefaultConfig(), nil, stateFp, "")
+	defer p.Close()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if got := p.byAddr["a:1"]; got == nil || got.State != "active" {
+		t.Fatalf("suspicious 应恢复 active，得到 %+v", got)
+	}
+	if got := p.byAddr["a:1"]; got != nil && got.InFlight != 0 {
+		t.Fatalf("重启后 InFlight 应清零，得到 %d", got.InFlight)
+	}
+	if got := p.byAddr["b:2"]; got == nil || got.State != "expired" {
+		t.Fatalf("已过期的 active 应标 expired，得到 %+v", got)
+	}
+}
+
+// 并发 Acquire/Release 槽位池：并发安全（配合 -race），结束后槽位全部归还。
+func TestAcquireReleaseConcurrent(t *testing.T) {
+	p := newTestPool(t, DefaultConfig(), nil)
+	p.mu.Lock()
+	now := time.Now()
+	p.ips = []*ProxyIP{
+		{Addr: "a:1", State: "active", ExpiresAt: now.Add(time.Hour), Capacity: 2},
+		{Addr: "b:2", State: "active", ExpiresAt: now.Add(time.Hour), Capacity: 2},
+	}
+	p.byAddr["a:1"] = p.ips[0]
+	p.byAddr["b:2"] = p.ips[1]
+	p.cfg.Enabled = true
+	p.cfg.IPCapacityConcurrency = 2
+	p.mu.Unlock()
+
+	var wg sync.WaitGroup
+	var ok int64
+	for i := 0; i < 40; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ip, rel := p.Acquire("u-" + itoa(i))
+			if ip != nil {
+				atomic.AddInt64(&ok, 1)
+				time.Sleep(time.Millisecond)
+				rel()
+				rel() // 幂等
+			}
+		}(i)
+	}
+	wg.Wait()
+	if ok == 0 {
+		t.Fatal("应至少成功占用一次槽位")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, ip := range p.ips {
+		if ip.InFlight != 0 {
+			t.Errorf("%s 并发归还后 InFlight 应为 0，得到 %d", ip.Addr, ip.InFlight)
+		}
+		if len(ip.InFlightAccounts) != 0 {
+			t.Errorf("%s 并发归还后 InFlightAccounts 应为空，得到 %v", ip.Addr, ip.InFlightAccounts)
 		}
 	}
 }
