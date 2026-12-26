@@ -148,6 +148,19 @@ func (c *Client) Headers(session string, extra map[string]string) http.Header {
 	return h
 }
 
+// needsLegacyToken 0.9 时代端点（points/*、onboarding/*、/models）上游只认 `token` 头；
+// 2.0 端点（chat/completions、desktop/models、workspace/*）只认 Authorization: Bearer。
+func needsLegacyToken(suffix string) bool {
+	s := strings.TrimLeft(suffix, "/")
+	switch {
+	case strings.HasPrefix(s, "points/"), strings.HasPrefix(s, "onboarding/"):
+		return true
+	case s == "models" || strings.HasPrefix(s, "models?"):
+		return true
+	}
+	return false
+}
+
 // Response 一次上游响应的封装。
 type Response struct {
 	Status int
@@ -192,6 +205,12 @@ func (c *Client) Do(ctx context.Context, method, suffix, session string, payload
 		return nil, err
 	}
 	req.Header = c.Headers(session, extra)
+	// 0.9 时代的 points/* / onboarding/* / models 端点只认 `token` 头（只发 Authorization: Bearer
+	// 会回 100002 缺少 token）；2.0 端点（chat/completions、desktop/models、workspace/*）
+	// 只认 Bearer，保持不发 token 以贴近原生 2.0 请求形状。
+	if session != "" && needsLegacyToken(suffix) && req.Header.Get("token") == "" {
+		req.Header.Set("token", session)
+	}
 
 	client, lease := c.clientFor(session)
 	if client == nil {

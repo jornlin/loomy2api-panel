@@ -805,3 +805,53 @@ func TestFirstLoginWithInvite(t *testing.T) {
 		t.Errorf("普通签到不该带 inviteCode: %v", got)
 	}
 }
+
+// TestLegacyTokenHeaderForLegacyEndpoints 0.9 端点（points/*、onboarding/*、/models）必须带
+// `token` 头（只发 Bearer 会回 100002 缺少 token）；2.0 端点（chat/completions、
+// desktop/models）不发 token，保持原生 2.0 请求形状。
+func TestLegacyTokenHeaderForLegacyEndpoints(t *testing.T) {
+	for _, tc := range []struct {
+		suffix string
+		want   bool
+	}{
+		{"points/records?record_type=all", true},
+		{"points/first-login", true},
+		{"points/activation", true},
+		{"onboarding/tasks", true},
+		{"onboarding/tasks/complete", true},
+		{"models", true},
+		{"chat/completions", false},
+		{"desktop/models", false},
+		{"search/tencent", false},
+		{"embeddings", false},
+	} {
+		if got := needsLegacyToken(tc.suffix); got != tc.want {
+			t.Errorf("needsLegacyToken(%q) = %v，期望 %v", tc.suffix, got, tc.want)
+		}
+	}
+
+	var sawToken []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawToken = append(sawToken, r.Header.Get("token"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":"000000","data":{}}`))
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL+"/api/v1", "2.0.0", "", 5*time.Second)
+
+	if _, err := c.Do(context.Background(), http.MethodGet, "points/records", "sess-1", nil, nil); err != nil {
+		t.Fatalf("Do points: %v", err)
+	}
+	if _, err := c.Do(context.Background(), http.MethodPost, "chat/completions", "sess-1", map[string]any{"x": 1}, nil); err != nil {
+		t.Fatalf("Do chat: %v", err)
+	}
+	if len(sawToken) != 2 {
+		t.Fatalf("应收到 2 个请求，得到 %d", len(sawToken))
+	}
+	if sawToken[0] != "sess-1" {
+		t.Errorf("points 端点应带 token 头，得到 %q", sawToken[0])
+	}
+	if sawToken[1] != "" {
+		t.Errorf("chat 端点不应带 token 头（原生 2.0 形状），得到 %q", sawToken[1])
+	}
+}

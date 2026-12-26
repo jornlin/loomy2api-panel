@@ -44,6 +44,10 @@ Content-Type: application/json
 
 - **双写 `Authorization` 与 `token`**：客户端 provider 配置里是 `useSessionAuth: true`，
   网关两种拼写都认，所以本项目两个都发。
+  实测（2026-12-26）：0.9 时代的 `points/*`、`onboarding/*`、`/models` 端点**只认 `token` 头**
+  （只发 `Authorization: Bearer` 会回 `{"code":"100002","desc":"缺少 token"}`）；
+  2.0 端点（`chat/completions`、`desktop/models`、workspace `points-summary`）只认 Bearer。
+  本项目：`legacy_headers=false`（默认）时仍对 0.9 端点单独补 `token` 头，2.0 端点保持只发 Bearer。
 - **`traceparent` 不能省**：实测缺失时请求会挂到超时而不是快速报错，
   这是最容易踩的坑。本项目每个请求都重新生成。
 
