@@ -25,7 +25,7 @@ config.proxy_pool ──▶ cmd/server（构造 provider + proxy.Pool + proxyAda
 
 ## 运行逻辑
 
-- **并发槽位池**：`Acquire(uid)` 在 active 且 `InFlight < Capacity` 的 IP 里选 `InFlight` 最小者（平手按 addr 字典序），`InFlight++` 并返回 `(ip, release)`；`release` 幂等（`sync.Once`），请求结束（流式在 body `Close`）归还槽位。**不按账号固定绑定**。
+- **并发槽位池**：`Acquire(uid)` 在 active 且 `InFlight < Capacity` 的 IP 里选 `InFlight` 最小者（平手按轮询起点 `pickSeq` 依次选），`InFlight++` 并返回 `(ip, release)`；`release` 幂等（`sync.Once`），请求结束（流式在 body `Close`）归还槽位。**不按账号固定绑定**。
 - **按需弹性（只看并发）**：`neededIPs = ceil((inflight - direct_max_concurrency) / ip_capacity_concurrency)`，受 `max_ips` 封顶。`inflight` 由 `withAuth` 只对网关端点（chat/responses/messages/embeddings/images/search）计数；token 只做面板统计，不作判据。
 - **热路径扩容**：`BeginRequest` 在并发跨阈值时、`Acquire` 无空闲槽位时，异步 `ensureCapacity`（1s 节流 + `ensureMu` 串行，防供应商限频）；后台每 10s tick 兜底。
 - **TTL 用满不提前释放**：到期 `reapExpired` 标 `expired`，按需补新；低峰仍有活跃 IP 时继续复用（不浪费已买的）。
@@ -43,6 +43,7 @@ config.proxy_pool ──▶ cmd/server（构造 provider + proxy.Pool + proxyAda
 | HTTP 200 业务错误信封（改判 502 后） | 按最终 502 记 `RecordFailure`（不记成成功） |
 | 2xx | `RecordSuccess`（`Requests++` 一次）；token 由 `record()` 按本次实际出口 `NoteProxySuccessAddr` → `AddTokens` 另记，不重复计请求 |
 | 429「模型服务当前繁忙」/ 4xx 请求错误 | **不记账**（429 是 provider 全局拥塞，非出口问题） |
+| 调用方取消（`context.Canceled`，请求记录里的 499） | **不记账**（客户端超时/断开，非出口故障） |
 
 - 本次实际出口地址由 `upstream.Do` 通过 `WithProxyAddr(ctx, &trace.proxyAddr)` 写入，并落到 `usage.Record.Proxy`（`usage.jsonl` 可看每请求出口）。
 - 模型回落不再记 IP（账号/模型问题）。

@@ -39,7 +39,7 @@
   "x_loomy_device_id": "",
   "_x_loomy_device_id": "[重启] X-Loomy-Device-ID，格式 ^[A-Za-z0-9][A-Za-z0-9._~-]{0,63}$；空 = 不发。不要填本机 ~/.loomy 的真实 device-id（会把无设备凭证的流量和原生客户端绑在一起）",
   "legacy_headers": false,
-  "_legacy_headers": "[重启] 是否发 1.x 遗留头（token 双写 + loomy-version）。默认 false：2.0.x 原生只发 Authorization Bearer、不发 loomy-version；true 可回退旧行为",
+  "_legacy_headers": "[重启] 是否对所有请求发 1.x 遗留头（token 双写 + loomy-version）。默认 false：2.0.x 原生只发 Authorization Bearer（0.9 端点 points/*、onboarding/*、/models 仍单独补 token 头，上游只认它）；true 可回退旧行为",
 
   "proxy": "",
   "_proxy": "全局出口代理（旧字段，保留键兼容）：直连时的兜底出口，如 http://127.0.0.1:7890；账号级 proxy 与代理池优先",

@@ -20,7 +20,7 @@
    - **429 繁忙**：上游集群容量问题，与是否使用非官方客户端无关（我们的数据和实测都指向时段性拥塞，夜间明显缓解，白天恢复 11%~19%）。修复方向是错峰与时间预算（已在上一轮改动完成），无法靠伪造客户端头消除。
      > 澄清措辞：多试几次（重试预算）**不能**提高上游对同一波拥塞的放行率，它的作用是让请求跨过几十秒的瞬时抖动；而 `busyGate` 错峰能减少「同一秒并发补打把 429 放大」的副作用。不要期待拉高重试次数显著降低上游 429 总量。
    - **风控**：与请求形态/设备证据/行为频率有关，风险来自长期、高频、缺少原生设备凭证的调用。应该做的是**降低暴露面、控制频率、不要伪造拿不到的凭证**，而不是试图「绕过检测」（伪造 `X-Loomy-Risk-Authorized` 反而有明确负面证据）。
-5. 报告写作时网关仍会发一些「非原生」信号；**已对齐**：不再发 `token`/`loomy-version`（`legacy_headers=false`）、`X-Loomy-Client` 默认 `loomy-desktop/2.0.2`、`X-Loomy-Request-Purpose`/`ChatId`/`MsgId`/`TurnId` 默认补；仍无法提供 `X-Loomy-Device-Token` / `X-Loomy-Risk-Authorized` / 签名 `traceparent`（不伪造，见 C 组）。
+5. 报告写作时网关仍会发一些「非原生」信号；**已对齐**：2.0 端点不再发 `token`/`loomy-version`（`legacy_headers=false`；0.9 的 `points/*`/`onboarding/*`/`/models` 仍要补 `token` 头）、`X-Loomy-Client` 默认 `loomy-desktop/2.0.2`、`X-Loomy-Request-Purpose`/`ChatId`/`MsgId`/`TurnId` 默认补；仍无法提供 `X-Loomy-Device-Token` / `X-Loomy-Risk-Authorized` / 签名 `traceparent`（不伪造，见 C 组）。
 
 ---
 
@@ -187,7 +187,7 @@
 |---|---|
 | `X-Loomy-Client` | ✅ 已做：默认对齐 `loomy-desktop/2.0.2`（可配）。**注意**：不要写 `loomy-desktop/2.0.0` 假装旧版，版本号和 `loomy-version` 组合在风控里可能被当作不一致。 |
 | `loomy-version` | 原生 2.0.x 不再发送该头。✅ 已做：默认不发（`legacy_headers=false` 时只发 Authorization Bearer）；保留开关可回退。 |
-| `token` 双写 | 原生只发 `Authorization: Bearer`；`token` 是 1.x 遗留。✅ 已做：默认不发（`legacy_headers` 保留开关）。 |
+| `token` 双写 | 原生只发 `Authorization: Bearer`；`token` 是 1.x 遗留。✅ 已做：默认不发（`legacy_headers` 保留开关）。⚠️ 例外：0.9 端点（`points/*`、`onboarding/*`、`/models`）上游只认 `token` 头，仍单独补（见 `PROTOCOL.md`）。 |
 | `X-Loomy-Request-Purpose` | ✅ 已做：默认给 `/v1/chat/completions` 补 `chat.message`（`headerExtras`）。 |
 | `ChatId`/`MsgId`/`TurnId` | ✅ 已做：`headerExtras` 默认补；由会话键派生稳定 `ChatId`，每请求生成 `MsgId`/`TurnId`。 |
 | 请求体小差异 | 原生 `stream:true` 时带 `stream_options:{include_usage:true}`、`store:false`；网关可评估是否需要补上（现网关已内部强制 stream 取数；`include_usage` 对 usage 统计有利）。 |

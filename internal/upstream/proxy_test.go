@@ -382,3 +382,20 @@ func TestRecordExitAfterEnvelopeRejudge(t *testing.T) {
 		t.Errorf("改判 502 应记 1 次 failure，实际 %v", r.failure)
 	}
 }
+
+// TestRecordExitIgnoresCallerCanceled 调用方取消（context.Canceled，499）不是出口故障，
+// 不记 RecordFailure（否则客户端超时会把 IP 的失败数刷高）。
+func TestRecordExitIgnoresCallerCanceled(t *testing.T) {
+	r := &fakeRouter{}
+	c := NewClient("https://example.com/api/v1", "2.0.0", "", 5*time.Second)
+	c.SetProxyRouter(r)
+	c.recordExit("10.0.0.1:8080", 0, context.Canceled)
+	if len(r.failure) != 0 {
+		t.Fatalf("context.Canceled 不应记 failure，实际 %v", r.failure)
+	}
+	// 真实传输错误仍然记
+	c.recordExit("10.0.0.1:8080", 0, errors.New("dial tcp: i/o timeout"))
+	if len(r.failure) != 1 {
+		t.Fatalf("真实传输错误应记 1 次 failure，实际 %v", r.failure)
+	}
+}

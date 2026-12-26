@@ -125,7 +125,7 @@ func TestNeededIPsAboveDirect(t *testing.T) {
 	}
 }
 
-// ensureCapacity 在需要时拉取 IP；验活失败摘除；连续失败/风控摘除；TTL 用满不主动释放。
+// ensureCapacity 在需要时拉取 IP；验活失败摘除；失败/风控只统计不摘除；TTL 用满不主动释放。
 func TestPoolAcquireCheckAndReap(t *testing.T) {
 	prov := &fakeProvider{}
 	cfg := DefaultConfig()
@@ -356,7 +356,7 @@ func TestAcquireSlotPool(t *testing.T) {
 	p.cfg.IPCapacityConcurrency = 2
 	p.mu.Unlock()
 
-	// 第 1 个：两个都空，按 addr 字典序选 a:1
+	// 第 1 个：两个都空，轮询起点 0 → 选 a:1
 	ip1, rel1 := p.Acquire("u-1")
 	if ip1 == nil || ip1.Addr != "a:1" {
 		t.Fatalf("首次应选 a:1，得到 %v", ip1)

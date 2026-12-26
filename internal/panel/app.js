@@ -3097,7 +3097,7 @@ async function loadProxy() {
       tag.textContent = enabled ? '运行中' : (px.enabled ? '未生效' : '未启用');
     }
     if ($('proxyDesc')) $('proxyDesc').textContent = enabled
-      ? '低峰直连，在飞并发超过直连容量时自动提取短效 IP；到期淘汰后按需补新，失效 IP 立即摘除。'
+      ? '低峰直连，在飞并发超过直连容量时自动提取短效 IP；每个 IP 提供 N 个并发槽位（任何账号可占），请求结束归还；IP 在生命周期内始终可用。'
       : '未启用：全部请求走原生直连。点击右上角「代理设置」开启并填写快代理凭据。';
     const box = $('proxyStats');
     const tb = $('proxyBody');

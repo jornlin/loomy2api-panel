@@ -270,8 +270,8 @@ func (p *Pool) Get(name string) *Account {
 	return p.byName[name]
 }
 
-// UIDForSession 按登录态（session）反查账号名。供代理池按账号固定分组用：
-// upstream 全链路只传 session 字符串，需要还原成 uid 才能做「账号—IP」映射。
+// UIDForSession 按登录态（session）反查账号名。upstream 全链路只传 session 字符串，
+// 需要还原成 uid 才能查账号级手填出口（Account.Proxy）与展示代理槽位的占用账号。
 // 找不到返回空串（调用方按直连/兜底处理）。247 个号线性扫描开销可忽略。
 func (p *Pool) UIDForSession(session string) string {
 	if session == "" {

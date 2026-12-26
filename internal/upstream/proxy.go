@@ -278,6 +278,7 @@ func (c *Client) NoteProxySuccessAddr(addr string, tokens int64) {
 //   - 401（登录态失效，100002）/ 403（账号封禁）→ RecordRisk；
 //   - 2xx → RecordSuccess（token 由 NoteProxySuccessAddr 另记）；
 //   - 429「模型服务当前繁忙」是 provider 全局拥塞、与出口无关 → 不记账；
+//   - 调用方取消（context.Canceled，请求记录里的 499）→ 不记账（客户端超时/断开，不是出口故障）；
 //   - 其余 4xx（请求/模型问题）→ 不记账。
 //
 // Do 在 errEnvelope 改判 502 之后按最终 status 调用它：200+业务错误信封按 502 记
@@ -291,6 +292,9 @@ func (c *Client) recordExit(proxyAddr string, status int, err error) {
 		return
 	}
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return // 调用方取消：不是出口故障，不记账
+		}
 		r.RecordFailure(proxyAddr, err)
 		return
 	}
