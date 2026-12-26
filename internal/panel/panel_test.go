@@ -617,7 +617,7 @@ func TestCheckinSuccessClearsLastError(t *testing.T) {
 
 // TestCheckinAll 全量签到：只处理启用且会话有效的账号。
 func TestCheckinAll(t *testing.T) {
-	var hits int
+	var hits atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// 新手任务全已完成：签到链路里的自动领取只发一次 GET、不领分、不再刷额度，
 		// 这样 first-login 的调用次数仍能精确断言。
@@ -629,7 +629,7 @@ func TestCheckinAll(t *testing.T) {
 			return
 		}
 		if strings.Contains(r.URL.Path, "first-login") {
-			hits++
+			hits.Add(1)
 			_, _ = io.WriteString(w, `{"code":"000000","data":{"alreadyProcessed":true,
 				"currentBalance":10000,"permanentBalance":5000,"dailyBalance":5000,
 				"dailyQuota":5000,"dailyConsumed":0,"dailyCycleDate":"2026-10-21"}}`)
@@ -655,8 +655,8 @@ func TestCheckinAll(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("状态码 %d body %s", w.Code, w.Body.String())
 	}
-	if hits != 2 {
-		t.Errorf("first-login 应打 2 次（acc1 + 本地过期的 acc2），实际 %d", hits)
+	if hits.Load() != 2 {
+		t.Errorf("first-login 应打 2 次（acc1 + 本地过期的 acc2），实际 %d", hits.Load())
 	}
 	var out map[string]any
 	_ = json.Unmarshal(w.Body.Bytes(), &out)
