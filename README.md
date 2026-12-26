@@ -260,7 +260,7 @@ curl http://127.0.0.1:17890/v1/responses \
 | `proxy_pool.direct_max_concurrency` | `10` | 直连兜底并发上限：无可用 IP/槽位时最多允许该并发数直连（`0` = 不直连，超过返回 503）；有 IP 时始终优先走 IP |
 | `proxy_pool.ip_capacity_concurrency` | `15` | 单个代理 IP 的并发槽位数（任何账号的请求都可占任意槽位） |
 | `proxy_pool.max_ips` | `8` | 同时在线的最大 IP 数（0 = 不限） |
-| `proxy_pool.ttl_seconds` | `7200` | 单个 IP 预期寿命（未拿到真实到期时间的兜底）；到期淘汰后按需补新。生命周期内不因失败/风控摘除 |
+| `proxy_pool.ttl_seconds` | `7200` | 单个 IP 预期寿命兜底（真实剩余有效期以快代理 `getdpsvalidtime` 为准）；到期先验活确认，仍可用则刷新有效期继续用，不可用才标 `expired`；生命周期内不因失败/风控摘除 |
 | `proxy_pool.check_interval_seconds` | `60` | 主动验活间隔（0 = 关闭） |
 | `proxy_pool.probe_url` | `""` | 本地验活探测地址（供应商无验活接口时兜底）；空 = 不探测 |
 | `proxy_pool.fallback_direct` | `true` | 无可用 IP/槽位（或代理未启用）时是否回退原生直连（受 `direct_max_concurrency` 限制）；`false` = 返回 503 |

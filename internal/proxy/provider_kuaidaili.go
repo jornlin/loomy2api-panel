@@ -161,8 +161,8 @@ func (p *KuaidailiProvider) authParams(ctx context.Context, q url.Values) error 
 	return nil
 }
 
-// Fetch 拉取 n 个私密代理 IP。返回的 ProxyIP 已带本地 AcquiredAt 与 TTL 兜底到期时间；
-// 真实剩余有效期由调用方通过 ValidSeconds 补齐。
+// Fetch 拉取 n 个私密代理 IP。返回的 ProxyIP 带本地 AcquiredAt，ExpiresAt 留零值
+// （由 Pool 按 ttl_seconds 兜底，真实剩余有效期由 ValidSeconds/getdpsvalidtime 补齐）。
 func (p *KuaidailiProvider) Fetch(ctx context.Context, n int) ([]ProxyIP, error) {
 	if n <= 0 {
 		n = 1
@@ -214,8 +214,8 @@ func (p *KuaidailiProvider) Fetch(ctx context.Context, n int) ([]ProxyIP, error)
 		}
 		outList = append(outList, ProxyIP{
 			Addr: a, Username: username, Password: password,
-			AcquiredAt: now, ExpiresAt: now.Add(2 * time.Hour), // 兜底；随后 getdpsvalidtime 覆盖
-			State: "active", Source: p.Name(), OrderLeft: out.Data.OrderLeftCount,
+			AcquiredAt: now, // ExpiresAt 留零值：由 Pool 按 ttl_seconds 兜底，随后 getdpsvalidtime 覆盖
+			State:      "active", Source: p.Name(), OrderLeft: out.Data.OrderLeftCount,
 		})
 	}
 	if len(outList) == 0 {

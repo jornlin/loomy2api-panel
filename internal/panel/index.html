@@ -1708,11 +1708,11 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
         </div>
 
         <div class="ps-sec">
-          <div class="ps-sec-h"><h4>生命周期与回退</h4><span class="hint">用满 TTL 不提前释放，到期淘汰后按需补新</span></div>
+          <div class="ps-sec-h"><h4>生命周期与回退</h4><span class="hint">到期先验活确认：仍可用则刷新有效期继续用，不可用才标到期</span></div>
           <div class="grid2">
             <label class="fld"><span class="lb">IP TTL（秒）</span>
               <input name="proxy_ttl_seconds" type="number" min="60" placeholder="7200">
-              <span class="hint" id="proxyTtlHint">7200 秒 = 2 小时</span></label>
+              <span class="hint" id="proxyTtlHint">7200 秒 = 2 小时（供应商剩余有效期拿不到时的兜底）</span></label>
             <label class="fld"><span class="lb">主动验活间隔（秒）</span>
               <input name="proxy_check_interval_seconds" type="number" min="0" placeholder="60">
               <span class="hint" id="proxyCheckHint">60 秒主动验活一次；0 = 关闭</span></label>

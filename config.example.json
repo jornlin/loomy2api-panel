@@ -60,7 +60,7 @@
     "probe_url": "",
     "fallback_direct": true
   },
-  "_proxy_pool": "短效代理池（优先走 IP）：有请求即按并发（ceil(并发/ip_capacity_concurrency)，至少 1 个）取快代理私密代理 IP，有活跃 IP 且有空闲槽位时请求一定走 IP；每个 IP 提供 ip_capacity_concurrency 个并发槽位（任何账号可占任意槽位，请求结束归还）；IP 在 TTL 生命周期内始终可用（失败/风控只统计不摘除），仅到期/验活确认失效退出，人工释放只限确实不可用（invalid/expired）的 IP；面板标注状态（可用/待自测/自测失败/已失效/已到期）与自测（验活）结果并支持立即自测；无可用 IP/槽位时 fallback_direct=true 且直连并发 < direct_max_concurrency 才回退直连（0 = 不直连），否则返回 503，避免过多暴露本地 IP。provider 改动需重启，其余热生效",
+  "_proxy_pool": "短效代理池（优先走 IP）：有请求即按并发（ceil(并发/ip_capacity_concurrency)，至少 1 个）取快代理私密代理 IP，有活跃 IP 且有空闲槽位时请求一定走 IP；每个 IP 提供 ip_capacity_concurrency 个并发槽位（任何账号可占任意槽位，请求结束归还）；剩余有效期以快代理 getdpsvalidtime 为准（拿不到才用 ttl_seconds 兜底），到期先实际验活确认：仍可用则刷新有效期继续用，不可用才标 expired；IP 在 TTL 生命周期内始终可用（失败/风控只统计不摘除），仅到期/验活确认失效退出，人工释放只限确实不可用（invalid/expired）的 IP；面板标注状态（可用/待自测/自测失败/已失效/已到期）与自测（验活）结果并支持立即自测；无可用 IP/槽位时 fallback_direct=true 且直连并发 < direct_max_concurrency 才回退直连（0 = 不直连），否则返回 503，避免过多暴露本地 IP。provider 改动需重启，其余热生效",
 
   "default_model": "deepseek-v4.1-flash-1214",
   "strip_model_prefix": true,

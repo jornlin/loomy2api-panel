@@ -20,6 +20,7 @@ type fakeProvider struct {
 	n        int
 	failAll  bool
 	alive    map[string]bool
+	checkErr error
 	validSec int64
 	balance  int
 }
@@ -42,6 +43,9 @@ func (f *fakeProvider) Fetch(ctx context.Context, n int) ([]ProxyIP, error) {
 func (f *fakeProvider) CheckAlive(ctx context.Context, addrs []string) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.checkErr != nil {
+		return nil, f.checkErr
+	}
 	// 空集合以「非 nil 空切片」表达：Pool 用 nil 区分「Provider 不支持验活」。
 	out := make([]string, 0, len(addrs))
 	for _, a := range addrs {
@@ -52,7 +56,16 @@ func (f *fakeProvider) CheckAlive(ctx context.Context, addrs []string) ([]string
 	return out, nil
 }
 func (f *fakeProvider) ValidSeconds(ctx context.Context, addrs []string) (map[string]int64, error) {
-	return nil, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.validSec <= 0 {
+		return nil, nil
+	}
+	out := make(map[string]int64, len(addrs))
+	for _, a := range addrs {
+		out[a] = f.validSec
+	}
+	return out, nil
 }
 func (f *fakeProvider) Balance(ctx context.Context) (int, error) { return f.balance, nil }
 func (f *fakeProvider) BalanceDetail(ctx context.Context) (BalanceInfo, error) {
@@ -622,8 +635,100 @@ func TestLoadMigratesSuspiciousAndResetsInFlight(t *testing.T) {
 	if got := p.byAddr["a:1"]; got != nil && got.InFlight != 0 {
 		t.Fatalf("重启后 InFlight 应清零，得到 %d", got.InFlight)
 	}
-	if got := p.byAddr["b:2"]; got == nil || got.State != "expired" {
-		t.Fatalf("已过期的 active 应标 expired，得到 %+v", got)
+	if got := p.byAddr["b:2"]; got == nil || got.State != "active" {
+		t.Fatalf("已过期的 active 加载后应保持 active（等 reapExpired 先验活确认），得到 %+v", got)
+	}
+}
+
+// 到期先实际验活确认（以实测为准）：仍可用则刷新有效期继续用；不可用才标 expired。
+func TestReapExpiredConfirmsByProbe(t *testing.T) {
+	prov := &fakeProvider{alive: map[string]bool{"a:1": true}}
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.CheckIntervalSeconds = 0
+	p := newTestPool(t, cfg, prov)
+	now := time.Now()
+	p.mu.Lock()
+	p.ips = []*ProxyIP{
+		{Addr: "a:1", State: "active", ExpiresAt: now.Add(-time.Minute), Capacity: 1},
+		{Addr: "b:2", State: "active", ExpiresAt: now.Add(-time.Minute), Capacity: 1},
+	}
+	p.byAddr["a:1"] = p.ips[0]
+	p.byAddr["b:2"] = p.ips[1]
+	p.mu.Unlock()
+
+	p.reapExpired()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	a, b := p.byAddr["a:1"], p.byAddr["b:2"]
+	if a.State != "active" || !a.ExpiresAt.After(time.Now()) {
+		t.Fatalf("验活仍可用的到期 IP 应保持 active 并顺延有效期: %+v", a)
+	}
+	if b.State != "expired" {
+		t.Fatalf("验活不可用的到期 IP 应标 expired: %+v", b)
+	}
+}
+
+// 到期验活仍可用且供应商返回剩余有效期：用 getdpsvalidtime 刷新 ExpiresAt。
+func TestReapExpiredRefreshesValidSeconds(t *testing.T) {
+	prov := &fakeProvider{alive: map[string]bool{"a:1": true}, validSec: 1800}
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	p := newTestPool(t, cfg, prov)
+	now := time.Now()
+	p.mu.Lock()
+	p.ips = []*ProxyIP{{Addr: "a:1", State: "active", ExpiresAt: now.Add(-time.Minute), Capacity: 1}}
+	p.byAddr["a:1"] = p.ips[0]
+	p.mu.Unlock()
+	p.reapExpired()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	got := p.byAddr["a:1"]
+	if got.State != "active" {
+		t.Fatalf("应保持 active: %+v", got)
+	}
+	if d := time.Until(got.ExpiresAt); d < 29*time.Minute || d > 31*time.Minute {
+		t.Fatalf("应按 ValidSeconds=1800 刷新有效期，实际剩余 %v", d)
+	}
+}
+
+// 到期验活接口失败（无法确认）：顺延重试；超过宽限仍无法确认才标 expired。
+func TestReapExpiredUnconfirmedGrace(t *testing.T) {
+	prov := &fakeProvider{checkErr: errors.New("kuaidaili checkdpsvalid 失败 code=-51")}
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	p := newTestPool(t, cfg, prov)
+	now := time.Now()
+	p.now = func() time.Time { return now }
+	p.mu.Lock()
+	p.ips = []*ProxyIP{{Addr: "a:1", State: "active", ExpiresAt: now.Add(-time.Minute), Capacity: 1}}
+	p.byAddr["a:1"] = p.ips[0]
+	p.mu.Unlock()
+
+	p.reapExpired()
+	p.mu.Lock()
+	ip := p.byAddr["a:1"]
+	if ip.State != "active" || !ip.ExpiresAt.After(now) {
+		t.Fatalf("无法确认时应顺延重试而非直接摘除: %+v", ip)
+	}
+	p.mu.Unlock()
+
+	// 宽限期内再次到期确认（仍失败）→ 继续顺延
+	now = now.Add(expireRetryWindow + time.Second)
+	p.reapExpired()
+	p.mu.Lock()
+	if p.byAddr["a:1"].State != "active" {
+		t.Fatalf("宽限期内应保持 active: %+v", p.byAddr["a:1"])
+	}
+	p.mu.Unlock()
+
+	// 超过宽限 → 标 expired
+	now = now.Add(expireGraceWindow + time.Second)
+	p.reapExpired()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.byAddr["a:1"].State != "expired" {
+		t.Fatalf("超过宽限仍无法确认应标 expired: %+v", p.byAddr["a:1"])
 	}
 }
 

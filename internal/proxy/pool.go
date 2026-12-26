@@ -66,6 +66,12 @@ type Pool struct {
 	// pickSeq Acquire 的轮询起点（持 p.mu 自增）：最少占用者平手时按轮询顺序选，
 	// 避免串行请求永远落在同一个（可能已坏的）IP 上。
 	pickSeq uint64
+
+	// reapMu 串行化到期确认（tick 与 ensureCapacity 可能并发触发）。
+	reapMu sync.Mutex
+	// expireRetry 到期后验活接口失败（无法确认）的首次确认时刻（addr → 时间，持 p.mu）：
+	// 超过 expireGraceWindow 仍无法确认才按到期处理。
+	expireRetry map[string]time.Time
 }
 
 // SetOnRetire 注册出口摘除回调（应在 NewPool 后、开始服务前调用）。
@@ -84,7 +90,7 @@ type tokSample struct {
 func NewPool(cfg Config, provider Provider, stateFp, logPath string) *Pool {
 	p := &Pool{
 		cfg: cfg, provider: provider, stateFp: stateFp, logPath: logPath,
-		byAddr: map[string]*ProxyIP{},
+		byAddr: map[string]*ProxyIP{}, expireRetry: map[string]time.Time{},
 		stopCh: make(chan struct{}), doneCh: make(chan struct{}),
 		now: time.Now,
 	}
@@ -325,6 +331,9 @@ func (p *Pool) ensureCapacity() {
 	if p.provider == nil || !cfg.Enabled {
 		return
 	}
+	// 到期 IP 先验活确认（实测仍可用则刷新有效期，不可用才标 expired），
+	// 避免还没确认就补取新 IP（浪费提取量）。
+	p.reapExpired()
 	p.ensureMu.Lock()
 	defer p.ensureMu.Unlock()
 	need := p.neededIPs()
@@ -439,20 +448,108 @@ func (p *Pool) refreshBalance() {
 	_ = p.RefreshBalance()
 }
 
+const (
+	// expireRetryWindow 到期后验活确认的顺延窗口：到期不直接摘除，先实际验活（以实测为准）。
+	expireRetryWindow = 60 * time.Second
+	// expireGraceWindow 验活接口持续失败（无法确认）时最多宽限多久，超过按到期处理。
+	expireGraceWindow = 10 * time.Minute
+)
+
+// reapExpired 处理到期 IP：不直接摘除，先实际验活确认（以实测为准）。
+//   - 实测仍可用：用供应商剩余有效期（getdpsvalidtime）刷新 ExpiresAt（拿不到则顺延
+//     expireRetryWindow 再确认），继续使用；
+//   - 实测不可用：标 expired 并记录 expire 事件；
+//   - 验活接口失败（无法确认）：顺延 expireRetryWindow 重试，累计超过 expireGraceWindow
+//     才按到期处理。
 func (p *Pool) reapExpired() {
+	p.reapMu.Lock()
+	defer p.reapMu.Unlock()
 	now := p.now()
-	var retired []string
+	var due []string
 	p.mu.Lock()
 	for _, ip := range p.ips {
 		if ip.State == "active" && !now.Before(ip.ExpiresAt) {
-			ip.State = "expired"
-			log.Printf("[proxy] IP 到期: %s", ip.Addr)
-			p.logEventLocked("expire", ip)
-			retired = append(retired, ip.Addr)
+			due = append(due, ip.Addr)
 		}
 	}
 	p.mu.Unlock()
-	p.notifyRetired(retired)
+	if len(due) == 0 {
+		return
+	}
+	aliveSet, ok := p.probeAlive(due)
+	if !ok {
+		p.expireUnconfirmed(due, now)
+		return
+	}
+	var alive []string
+	for _, a := range due {
+		if aliveSet[a] {
+			alive = append(alive, a)
+		}
+	}
+	remaining := map[string]int64{}
+	if len(alive) > 0 && p.provider != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		if m, err := p.provider.ValidSeconds(ctx, alive); err == nil {
+			remaining = m
+		}
+		cancel()
+	}
+	now = p.now()
+	var expired []string
+	p.mu.Lock()
+	for _, addr := range due {
+		ip := p.byAddr[addr]
+		if ip == nil || ip.State != "active" {
+			continue
+		}
+		delete(p.expireRetry, addr)
+		if !aliveSet[addr] {
+			ip.State = "expired"
+			log.Printf("[proxy] 到期且验活不可用，标记到期: %s", addr)
+			p.logEventLocked("expire", ip)
+			expired = append(expired, addr)
+			continue
+		}
+		if sec := remaining[addr]; sec > 0 {
+			ip.ExpiresAt = now.Add(time.Duration(sec) * time.Second)
+			log.Printf("[proxy] 到期但验活仍可用，刷新有效期 %s: +%ds", addr, sec)
+		} else {
+			ip.ExpiresAt = now.Add(expireRetryWindow)
+			log.Printf("[proxy] 到期但验活仍可用，顺延 %s 再确认: %s", expireRetryWindow, addr)
+		}
+	}
+	p.mu.Unlock()
+	p.notifyRetired(expired)
+}
+
+// expireUnconfirmed 到期后验活接口失败（无法确认）：顺延重试，超过 expireGraceWindow
+// 仍无法确认才按到期处理（避免供应商抖动时把仍可用的 IP 丢掉）。
+func (p *Pool) expireUnconfirmed(due []string, now time.Time) {
+	var expired []string
+	p.mu.Lock()
+	for _, addr := range due {
+		ip := p.byAddr[addr]
+		if ip == nil || ip.State != "active" {
+			continue
+		}
+		first, seen := p.expireRetry[addr]
+		if !seen {
+			first = now
+			p.expireRetry[addr] = now
+		}
+		if now.Sub(first) >= expireGraceWindow {
+			ip.State = "expired"
+			log.Printf("[proxy] 到期且持续无法验活确认，标记到期: %s", addr)
+			p.logEventLocked("expire", ip)
+			expired = append(expired, addr)
+			delete(p.expireRetry, addr)
+			continue
+		}
+		ip.ExpiresAt = now.Add(expireRetryWindow)
+	}
+	p.mu.Unlock()
+	p.notifyRetired(expired)
 }
 
 func (p *Pool) checkAlive() { p.checkAliveFor("") }
@@ -460,6 +557,39 @@ func (p *Pool) checkAlive() { p.checkAliveFor("") }
 // CheckNow 立即对活跃 IP 执行一次验活（自测）；addr 为空 = 全部活跃 IP。
 // 验活不通过的 IP 会标 invalid（供应商确认失效）并从活跃列表摘除。
 func (p *Pool) CheckNow(addr string) { p.checkAliveFor(addr) }
+
+// probeAlive 实际验活：返回仍可用的 addr 集合；ok=false 表示无法确认
+// （验活接口失败，或 Provider 不支持官方验活且没有配置 probe_url 本地探测）。
+func (p *Pool) probeAlive(addrs []string) (map[string]bool, bool) {
+	if len(addrs) == 0 {
+		return map[string]bool{}, true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var alive []string
+	if p.provider != nil {
+		var err error
+		alive, err = p.provider.CheckAlive(ctx, addrs)
+		if err != nil {
+			// Provider 验活接口失败（网络/限频）：本轮没有可信判据，不摘除，
+			// 避免把整池 IP 在供应商抖动时全部误判为失效。
+			log.Printf("[proxy] 验活接口失败，跳过本轮: %v", err)
+			return nil, false
+		}
+	}
+	if alive == nil {
+		// Provider 不支持官方验活（返回 nil, nil）：走本地探测兜底（ProbeURL）。
+		alive = p.localProbe(ctx, addrs)
+		if alive == nil {
+			return nil, false
+		}
+	}
+	set := make(map[string]bool, len(alive))
+	for _, a := range alive {
+		set[a] = true
+	}
+	return set, true
+}
 
 // checkAliveFor 对活跃 IP（可限定 addr）执行一次验活，更新 LastCheckAt/LastCheckOK。
 func (p *Pool) checkAliveFor(addr string) {
@@ -474,29 +604,9 @@ func (p *Pool) checkAliveFor(addr string) {
 	if len(addrs) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	var alive []string
-	var err error
-	if p.provider != nil {
-		alive, err = p.provider.CheckAlive(ctx, addrs)
-	}
-	if err != nil {
-		// Provider 验活接口失败（网络/限频）：本轮没有可信判据，跳过摘除，
-		// 避免把整池 IP 在供应商抖动时全部误判为失效。
-		log.Printf("[proxy] 验活接口失败，跳过本轮: %v", err)
+	aliveSet, ok := p.probeAlive(addrs)
+	if !ok {
 		return
-	}
-	if alive == nil {
-		// Provider 不支持官方验活（返回 nil, nil）：走本地探测兜底（ProbeURL）。
-		alive = p.localProbe(ctx, addrs)
-		if alive == nil {
-			return
-		}
-	}
-	aliveSet := map[string]bool{}
-	for _, a := range alive {
-		aliveSet[a] = true
 	}
 	now := p.now()
 	var retired []string
@@ -515,6 +625,7 @@ func (p *Pool) checkAliveFor(addr string) {
 			ip.LastError = "" // 验活通过即认为出口可用，清空上次请求错误
 		} else {
 			ip.State = "invalid"
+			delete(p.expireRetry, ip.Addr)
 			log.Printf("[proxy] 验活失败，摘除: %s", ip.Addr)
 			p.logEventLocked("invalid", ip)
 			retired = append(retired, ip.Addr)
@@ -708,6 +819,7 @@ func (p *Pool) ReleaseIP(addr string) bool {
 	ip.State = "released"
 	ip.InFlight = 0
 	ip.InFlightAccounts = nil
+	delete(p.expireRetry, addr)
 	p.logEventLocked("release", ip)
 	p.mu.Unlock()
 	p.notifyRetired([]string{addr})
@@ -726,6 +838,7 @@ func (p *Pool) ReleaseAll() int {
 		ip.State = "released"
 		ip.InFlight = 0
 		ip.InFlightAccounts = nil
+		delete(p.expireRetry, ip.Addr)
 		p.logEventLocked("release", ip)
 		addrs = append(addrs, ip.Addr)
 	}
@@ -975,7 +1088,6 @@ func (p *Pool) load() {
 	if json.Unmarshal(raw, &sf) != nil {
 		return
 	}
-	now := p.now()
 	p.mu.Lock()
 	capPer := p.cfg.IPCapacityConcurrency
 	if capPer <= 0 {
@@ -987,9 +1099,8 @@ func (p *Pool) load() {
 		if ip.State == "suspicious" {
 			ip.State = "active"
 		}
-		if ip.State == "active" && !now.Before(ip.ExpiresAt) {
-			ip.State = "expired"
-		}
+		// 已过期的 active 不在这里直接标 expired：交给 reapExpired 先实际验活确认
+		// （实测仍可用则刷新有效期，不可用才标 expired）。
 		// 进程重启后在飞请求已消失：槽位占用清零。
 		ip.InFlight = 0
 		ip.InFlightAccounts = nil
