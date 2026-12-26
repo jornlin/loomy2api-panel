@@ -22,8 +22,9 @@ type ProxyIP struct {
 	// Addr host:port（HTTP/HTTPS 代理）。
 	Addr string `json:"addr"`
 	// Username/Password 供应商鉴权（可空：IP 白名单模式）。
-	Username string `json:"-"`
-	Password string `json:"-"`
+	// 持久化到 proxy.json（重启后仍能走该 IP）；面板 Snapshot 里会清掉不回显。
+	Username string `json:"username,omitempty"`
+	Password string `json:"password,omitempty"`
 	// AcquiredAt/ExpiresAt 生命周期（本地时间；ExpiresAt 优先用供应商返回的真实到期时间）。
 	AcquiredAt time.Time `json:"acquired_at"`
 	ExpiresAt  time.Time `json:"expires_at"`

@@ -31,7 +31,7 @@ config.proxy_pool ──▶ cmd/server（构造 provider + proxy.Pool + proxyAda
 - **TTL 用满不提前释放**：到期 `reapExpired` 标 `expired`，按需补新；低峰仍有活跃 IP 时继续复用（不浪费已买的）。
 - **主动验活**：每 `check_interval_seconds` 调 `Provider.CheckAlive`（接口失败跳过本轮，不整池误摘；供应商确认失效 → `invalid`）；Provider 不支持时走 `probe_url` 本地探测。
 - **失败/风控只统计不摘除**：`RecordFailure`/`RecordRisk` 只累加计数；**IP 在 TTL 生命周期内始终可用**。退出只有三种：TTL 到期（`expired`）、供应商验活确认失效（`invalid`）、人工释放（`released`，`ReleaseIP`/`ReleaseAll`）。
-- **持久化**：`proxy.json`（活跃 IP + 统计，`state_file` 同目录；重启后 `InFlight` 清零；旧 `suspicious` 状态加载为 `active`）、`proxy-events.jsonl`（`acquire/expire/invalid/release` 事件，保留最近 64 条历史）。
+- **持久化**：`proxy.json`（活跃 IP + 统计 + 代理鉴权 `username/password`（重启后仍可用；面板 Snapshot 不回显）；重启后 `InFlight` 清零；旧 `suspicious` 状态加载为 `active`；旧文件缺鉴权时从 Provider 补齐）、`proxy-events.jsonl`（`acquire/expire/invalid/release` 事件，保留最近 64 条历史）。
 - **状态**：`FallbackDirect=false` 且无空闲槽位 → `ErrNoProxyExit`：server 返回 503、不罚账号、不换号重试。`FallbackAllowed` 在 `enabled=false` 时返回 true（未启用时始终可直连）。
 
 ## 记账口径（loomy 版）

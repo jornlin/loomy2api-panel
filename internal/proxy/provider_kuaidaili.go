@@ -370,6 +370,19 @@ func intAny(v any, fallback int) int {
 	return fallback
 }
 
+// ProxyAuth 返回当前生效的代理鉴权用户名/密码（配置优先；留空自动从快代理获取）。
+// 供 Pool 在重启加载旧状态（未持久化凭据）时补齐。
+func (p *KuaidailiProvider) ProxyAuth(ctx context.Context) (string, string) {
+	_, _, _, u, pw := p.creds()
+	if u != "" {
+		return u, pw
+	}
+	if u, pw, err := p.fetchProxyAuthorization(ctx); err == nil && u != "" {
+		return u, pw
+	}
+	return "", ""
+}
+
 // fetchProxyAuthorization 自动获取订单的代理鉴权用户名/密码（GET /api/getproxyauthorization?plaintext=1）。
 // 用户在面板填了用户名/密码时优先用配置值，不调用此接口。
 func (p *KuaidailiProvider) fetchProxyAuthorization(ctx context.Context) (string, string, error) {

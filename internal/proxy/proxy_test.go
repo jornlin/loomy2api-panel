@@ -556,3 +556,69 @@ func TestAcquireReleaseConcurrent(t *testing.T) {
 		}
 	}
 }
+
+// authProvider 实现 ProxyAuth 的测试 Provider（模拟快代理重启后补凭据）。
+type authProvider struct {
+	fakeProvider
+	user, pass string
+}
+
+func (a *authProvider) ProxyAuth(ctx context.Context) (string, string) { return a.user, a.pass }
+
+// 代理鉴权凭据持久化到 proxy.json（重启后仍可用）；Snapshot 不回显凭据。
+func TestProxyCredentialsPersistedAndHiddenInSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	stateFp := dir + "/proxy.json"
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	p := NewPool(cfg, &fakeProvider{}, stateFp, "")
+	p.mu.Lock()
+	now := time.Now()
+	ip := &ProxyIP{Addr: "a:1", State: "active", ExpiresAt: now.Add(time.Hour), Capacity: 15,
+		Username: "kuai-user", Password: "kuai-pass"}
+	p.ips = []*ProxyIP{ip}
+	p.byAddr["a:1"] = ip
+	p.mu.Unlock()
+	p.save()
+	p.Close()
+
+	// 重新加载：凭据应还在
+	p2 := NewPool(cfg, &fakeProvider{}, stateFp, "")
+	defer p2.Close()
+	p2.mu.Lock()
+	got := p2.byAddr["a:1"]
+	p2.mu.Unlock()
+	if got == nil || got.Username != "kuai-user" || got.Password != "kuai-pass" {
+		t.Fatalf("重启后凭据丢失: %+v", got)
+	}
+	// Snapshot 不回显凭据
+	snap := p2.Snapshot()
+	ips := snap["ips"].([]*ProxyIP)
+	if len(ips) != 1 || ips[0].Username != "" || ips[0].Password != "" {
+		t.Fatalf("Snapshot 不应回显凭据: %+v", ips)
+	}
+}
+
+// 旧 proxy.json 没有持久化凭据：NewPool 加载后从 Provider 补齐（避免 407）。
+func TestFillMissingProxyAuthOnLoad(t *testing.T) {
+	dir := t.TempDir()
+	stateFp := dir + "/proxy.json"
+	now := time.Now()
+	raw, _ := json.Marshal(map[string]any{
+		"ips": []map[string]any{{"addr": "a:1", "state": "active", "expires_at": now.Add(time.Hour)}},
+	})
+	if err := os.WriteFile(stateFp, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prov := &authProvider{user: "u-fill", pass: "p-fill"}
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	p := NewPool(cfg, prov, stateFp, "")
+	defer p.Close()
+	p.mu.Lock()
+	got := p.byAddr["a:1"]
+	p.mu.Unlock()
+	if got == nil || got.Username != "u-fill" || got.Password != "p-fill" {
+		t.Fatalf("应从 Provider 补齐凭据，得到 %+v", got)
+	}
+}

@@ -85,8 +85,46 @@ func NewPool(cfg Config, provider Provider, stateFp, logPath string) *Pool {
 	p.stats.Balance = -1
 	p.stats.FetchBalance = -1
 	p.load()
+	// 旧版 proxy.json 没持久化代理鉴权（json:"-"）：加载后从 Provider 补齐，
+	// 否则用了这些 IP 的请求会 407 Proxy Authentication Required。
+	p.fillMissingProxyAuth()
 	go p.loop()
 	return p
+}
+
+// fillMissingProxyAuth 给缺鉴权的活跃 IP 补上用户名/密码（Provider 支持时）。
+func (p *Pool) fillMissingProxyAuth() {
+	ap, ok := p.provider.(interface {
+		ProxyAuth(ctx context.Context) (username, password string)
+	})
+	if !ok {
+		return
+	}
+	p.mu.Lock()
+	need := false
+	for _, ip := range p.ips {
+		if ip.State == "active" && ip.Username == "" {
+			need = true
+			break
+		}
+	}
+	p.mu.Unlock()
+	if !need {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	u, pw := ap.ProxyAuth(ctx)
+	if u == "" {
+		return
+	}
+	p.mu.Lock()
+	for _, ip := range p.ips {
+		if ip.State == "active" && ip.Username == "" {
+			ip.Username, ip.Password = u, pw
+		}
+	}
+	p.mu.Unlock()
 }
 
 // Close 停止后台循环并落盘。
@@ -749,6 +787,7 @@ func (p *Pool) Snapshot() map[string]any {
 		if ip.State == "active" && now.Before(ip.ExpiresAt) {
 			cp := *ip
 			cp.Capacity = capPer
+			cp.Username, cp.Password = "", "" // 凭据不通过面板 API 回显
 			usedSlots += cp.InFlight
 			if len(ip.InFlightAccounts) > 0 {
 				cp.InFlightAccounts = make(map[string]int, len(ip.InFlightAccounts))
