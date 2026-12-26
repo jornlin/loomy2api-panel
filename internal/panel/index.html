@@ -1303,6 +1303,20 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
               <label class="fld"><span class="lb">熔断退避上限（秒）</span><input name="breaker_cooldown_max_seconds" type="number" min="1"></label>
             </div>
             <div class="switch"><span class="lb">上游繁忙 429（模型服务当前繁忙）递增退避阶梯：15s→30s→1m→3m→5m→10m→15m→30m→1h→3h→6h→12h，成功清零，到期半开探测（推荐开）</span><input type="checkbox" name="busy_ladder"></div>
+            <div class="grid3">
+              <label class="fld"><span class="lb">繁忙 429 额外换号次数</span><input name="busy_retries" type="number" min="0" max="20" placeholder="12"><span class="hint">单个请求最多尝试 = max_retries + 本值</span></label>
+              <label class="fld"><span class="lb">繁忙换号前退避（毫秒）</span><input name="busy_retry_delay_ms" type="number" min="0" placeholder="250"><span class="hint">递增 ×4 封顶，±50% 抖动</span></label>
+              <label class="fld"><span class="lb">繁忙重试总预算（毫秒）</span><input name="busy_retry_budget_ms" type="number" min="0" placeholder="20000"><span class="hint">从请求进入起算，0 = 不限制</span></label>
+            </div>
+            <div class="switch"><span class="lb">全池上游繁忙降速闸（按模型滑动窗口限并发：占比 ≥ 低阈值降半速、≥ 高阈值降到最低并发 + 平滑放行）</span><input type="checkbox" name="pool_busy_throttle"></div>
+            <div class="grid3">
+              <label class="fld"><span class="lb">降速基准并发</span><input name="pool_busy_throttle_max_concurrent" type="number" min="0" placeholder="8"><span class="hint">半速上限 = 该值 / 2；0 = 关闭降速</span></label>
+              <label class="fld"><span class="lb">最低并发</span><input name="pool_busy_throttle_min_concurrent" type="number" min="1" placeholder="1"></label>
+              <label class="fld"><span class="lb">统计窗口（秒）</span><input name="pool_busy_throttle_window_seconds" type="number" min="5" placeholder="60"></label>
+              <label class="fld"><span class="lb">最少样本数</span><input name="pool_busy_throttle_min_samples" type="number" min="1" placeholder="12"><span class="hint">不足时样本里有 429 即按最低速</span></label>
+              <label class="fld"><span class="lb">低阈值占比</span><input name="pool_busy_throttle_low_ratio" type="number" min="0" max="1" step="0.01" placeholder="0.25"><span class="hint">≥ 该值降半速</span></label>
+              <label class="fld"><span class="lb">高阈值占比</span><input name="pool_busy_throttle_high_ratio" type="number" min="0" max="1" step="0.01" placeholder="0.6"><span class="hint">≥ 该值降最低速</span></label>
+            </div>
             <h4 class="sub">调度与存储</h4>
             <div class="grid3">
               <label class="fld"><span class="lb">加权候选短名单大小</span><input name="pick_top_n" type="number" min="1"></label>

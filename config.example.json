@@ -85,7 +85,7 @@
   "pool_busy_throttle_window_seconds": 60,
   "_pool_busy_throttle_window_seconds": "降速闸统计窗口（秒）",
   "pool_busy_throttle_min_samples": 12,
-  "_pool_busy_throttle_min_samples": "窗口内最少样本数，不足不降速",
+  "_pool_busy_throttle_min_samples": "窗口内最少样本数：不足时样本里只要出现过 429/上游故障就按最低速（繁忙波峰每 60s 可能只有十几次尝试）",
   "pool_busy_throttle_low_ratio": 0.25,
   "_pool_busy_throttle_low_ratio": "上游不健康占比达到该值降为半速",
   "pool_busy_throttle_high_ratio": 0.6,

@@ -174,7 +174,7 @@
 
 | 项 | 现状 | 建议 |
 |---|---|---|
-| 重试风暴 | `busy_retries=12` + `busyGate` 同模型错峰 + 递增退避阶梯（`busy_ladder`，15s→…→12h）+ 半开探测；全池退避时请求等待最早恢复 | 保持；业务低峰（夜间）可更积极，白天峰值用 `busy_retry_budget_ms=20s` 兜底 |
+| 重试风暴 | `busy_retries=12` + `busyGate` 同模型错峰 + 递增退避阶梯（`busy_ladder`，15s→…→12h）+ 半开探测；全池退避时请求等待最早恢复 | 保持；业务低峰（夜间）可更积极，白天峰值用 `busy_retry_budget_ms=20s` 兜底；同一请求内已打过的号会被排除（`tried`） |
 | 账号失败污染 | 已改为 provider 全局繁忙/上游 5xx 不计账号（不罚号、不熔断、不解绑粘性） | 保持 |
 | 429 客户端退避 | 已补 `Retry-After: 2` | 注意 Claude Code 等 SDK 对 429 有自带退避；真正兜底还是网关端 |
 | **流量削峰** | 已做「全池级 busy 降速闸」（`poolgate.go`：按模型 60s 窗口统计不健康占比（429+5xx/传输 ÷ 429+5xx+200），偏高半速、很高最低速+平滑放行） | 已落地；按 `/metrics` 的 `loomy2api_pool_busy_ratio` 观察后调阈值 |

@@ -147,7 +147,7 @@ func TestBusyWaveNoRepeatedHitWithinCooldown(t *testing.T) {
 		}
 	}
 	recs := h.Ledger.Recent(20, usage.RecordFilter{})
-	hits := map[string]int{}
+	busyHits := map[string]int{} // 仅统计被 429 打回的次数
 	for _, rec := range recs {
 		seen := map[string]bool{}
 		for _, tr := range rec.Trail {
@@ -155,13 +155,16 @@ func TestBusyWaveNoRepeatedHitWithinCooldown(t *testing.T) {
 				t.Errorf("同一请求内账号 %s 被重复尝试（退避窗口内不应回选）", tr.Account)
 			}
 			seen[tr.Account] = true
-			hits[tr.Account]++
+			if tr.Kind == "busy" {
+				busyHits[tr.Account]++
+			}
 		}
 	}
-	// 跨请求：退避窗口（15s）内同一账号最多成功 1 次（probe 成功清零）或被打 1 次。
-	for name, n := range hits {
-		if n > 2 {
-			t.Errorf("账号 %s 在 %d 个并发请求中被打了 %d 次（退避窗口内不应反复命中）", name, nreq, n)
+	// 跨请求：同一账号被 429 打回的次数不应过多（并发请求在同一波繁忙里
+	// 各自选号，可能同时选中同一个号，但每次命中都会进入退避，不会反复打回）。
+	for name, n := range busyHits {
+		if n > 3 {
+			t.Errorf("账号 %s 在 %d 个并发请求中被 429 打回 %d 次（退避窗口内不应反复命中）", name, nreq, n)
 		}
 	}
 }

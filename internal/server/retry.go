@@ -151,14 +151,29 @@ func (h *Handler) acquireWithGrace(ctx context.Context, tried []string, model, s
 	// 试过一遍后，池里只剩退避中的号——它们退避到期后正是该再试的号（阶梯就是
 	// 这么设计的：到期 → 半开探测 → 仍忙则升档）。用 tried 去算恢复等待会得到 0，
 	// 于是 1 秒就 429 失败，白等不到恢复。
+	// 恢复等待与再选号优先排除 tried：本请求已经打过的号（刚 429 的）在退避
+	// 窗口内不能再次选中——退避阶梯的意义就是不让同一请求反复打回同一批号。
+	// 只有 tried 把池子试遍、排除后已无任何候选时，才退回从全部号里等最早
+	// 恢复的那一个（走完一轮退避的号正是该重试的号），避免 1 秒就 429 失败。
+	// 所有候选都已试过（tried 覆盖全池）：此时只能从全部号里等最早恢复的那个
+	// 再试（走完一轮退避的号正是该重试的号），否则 1 秒就 429 失败、白等不到恢复。
+	exhausted := len(tried) > 0 && h.Pool.NextBusyRecovery(model, tried) <= 0
 	busyWait := false // 是否因为「全池在 busy 退避」而非其它原因没有候选
 	for {
-		wait := h.Pool.NextBusyRecovery(model, nil)
+		var wait float64
+		if exhausted {
+			wait = h.Pool.NextBusyRecovery(model, nil)
+		} else {
+			wait = h.Pool.NextBusyRecovery(model, tried)
+		}
 		if wait <= 0 {
 			// 没有仍在退避的号了：若有刚到期（上面的 grace 等待期间已过）的
-			// busy 号，允许从全部号里再选一次（走完一轮退避的号正是该重试的号）；
-			// 否则说明无候选是别的原因（比如全部 400），保持原样失败。
-			if h.Pool.AnyBusyRecovered(model, nil) {
+			// busy 号，允许从全部号里再选一次。
+			if h.Pool.AnyBusyRecovered(model, tried) {
+				if a2, e2 := h.Pool.Acquire(tried, model, skey); e2 == nil {
+					return a2, nil
+				}
+			} else if exhausted {
 				if a2, e2 := h.Pool.Acquire(nil, model, skey); e2 == nil {
 					return a2, nil
 				}
@@ -192,7 +207,11 @@ func (h *Handler) acquireWithGrace(ctx context.Context, tried []string, model, s
 		if err := h.acquireBusySlot(ctx, model); err != nil {
 			return nil, err
 		}
-		if a, err = h.Pool.Acquire(nil, model, skey); err == nil {
+		exclude := tried
+		if exhausted {
+			exclude = nil
+		}
+		if a, err = h.Pool.Acquire(exclude, model, skey); err == nil {
 			return a, nil
 		}
 	}

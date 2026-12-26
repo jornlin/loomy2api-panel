@@ -181,10 +181,20 @@ func (g *poolGate) busyRatio(model string) (ratio float64, samples int) {
 	return float64(busy) / float64(n), n
 }
 
-// level 当前档位：0=满速，1=半速，2=最低速，3=最低速 + 平滑间隔。
+// level 当前档位：0=满速，1=半速，2=最低速（+平滑间隔）。
+// 样本数不足 minSamples 时：样本里只要出现 429/上游故障就按最低档处理
+// （「一次都没成功」就是拥塞信号），全成功则维持满速。繁忙波峰里每 60s 可能
+// 只有十几次尝试，旧逻辑不足样本数就放行，降速闸在真正的拥塞高峰永远不触发
+// （线上实测 429 占比 90% 仍放满速）。
 func (g *poolGate) level(model string) (int, int) {
 	ratio, samples := g.busyRatio(model)
+	if samples == 0 {
+		return 0, 0
+	}
 	if samples < g.minSamples {
+		if ratio > 0 {
+			return 2, g.minConcurrent
+		}
 		return 0, 0
 	}
 	switch {
@@ -284,7 +294,16 @@ func (g *poolGate) levelLocked(model string) (int, int) {
 		return 0, 0
 	}
 	busy, n := g.countLocked(m)
+	if n == 0 {
+		return 0, 0
+	}
+	// 窗口样本数不足 minSamples 时：只要样本里出现 429/上游故障就按最低档
+	// 处理（小样本下占比噪声大，但「一次都没成功」就是拥塞信号）；全成功则
+	// 维持满速。这样繁忙波峰里每 60s 只有几次尝试时降速闸也能真正生效。
 	if n < g.minSamples {
+		if busy > 0 {
+			return 2, g.minConcurrent
+		}
 		return 0, 0
 	}
 	ratio := float64(busy) / float64(n)

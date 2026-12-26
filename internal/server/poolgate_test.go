@@ -10,12 +10,13 @@ func TestPoolGateLevels(t *testing.T) {
 	g := newPoolGate()
 	g.configure(8, time.Minute, 4, 0.25, 0.60, 2)
 
-	// 样本不足：满速
+	// 样本不足且已出现 429：按最低档（「一次都没成功」就是拥塞信号）；
+	// 全成功（或样本为 0）才不限并发。
 	for i := 0; i < 2; i++ {
 		g.record("m", true)
 	}
-	if lvl, lim := g.level("m"); lvl != 0 || lim != 0 {
-		t.Fatalf("样本不足应不限并发（level=0 limit=0），实际 level=%d limit=%d", lvl, lim)
+	if lvl, lim := g.level("m"); lvl != 2 || lim != 2 {
+		t.Fatalf("样本不足但有 429 应最低速（level=2 limit=2），实际 level=%d limit=%d", lvl, lim)
 	}
 	for i := 0; i < 2; i++ {
 		g.record("m", false)
