@@ -2967,7 +2967,7 @@ PG_RENDER.pk = () => { if (lastPackages) renderPackages(lastPackages); };
 PG_RENDER.pkd = () => { if (lastPackages) renderPackages(lastPackages); };
 
 /* ── 代理池 ──────────────────────────────────────────────────────
-   短效代理 IP 池（按需弹性：低峰直连，并发超阈值才取 IP）。
+   短效代理 IP 池（优先走 IP：有请求即按并发取 IP，无可用 IP 时才受限回退直连）。
    数据接口：GET proxy/status · POST proxy/balance · GET proxy/events。
    配置走 /panel/api/config 的 proxy_pool 段（只提交该段，深合并到 config.json）。 */
 let proxyConfigLoaded = false;
@@ -2980,7 +2980,7 @@ function proxyProviderLabel(p) {
   return String(p);
 }
 
-// proxyCalcHint：把「直连容量 → 单 IP 承载 → 需要几个 IP」的关联关系可视化。
+// proxyCalcHint：把「并发 → 单 IP 承载 → 需要几个 IP / 直连兜底上限」的关联关系可视化。
 function proxyCalcHint() {
   const f = $('proxyForm');
   if (!f) return;
@@ -2990,18 +2990,17 @@ function proxyCalcHint() {
   const max = Math.max(0, v('proxy_max_ips'));
   const simEl = $('proxySimConc');
   const sim = Math.max(0, simEl ? (Number(simEl.value) || 0) : 40);
-  const over = Math.max(0, sim - dc);
-  const rawNeed = Math.ceil(over / ic);
+  const rawNeed = sim > 0 ? Math.ceil(sim / ic) : 0;
   const need = (max > 0 && rawNeed > max) ? max : rawNeed;
   const set = (id, text) => { const el = $(id); if (el) el.textContent = text; };
   set('calcDirect', String(dc));
-  set('calcOver', String(over));
   set('calcIps', String(need));
   const note = $('proxyCalcNote');
   if (note) {
+    const base = '并发全部由 IP 槽位承载（每 IP ' + ic + ' 个并发槽位，任何账号可占任意槽位）；无可用 IP/槽位时最多 ' + dc + ' 个并发直连兜底' + (dc > 0 ? '' : '（0 = 不直连）') + '，超过返回 503。';
     note.textContent = (max > 0 && rawNeed > max)
-      ? '模拟并发 ' + sim + ' 时理论需要 ' + rawNeed + ' 个 IP，已按「最大 IP 数 ' + max + '」封顶；超出承载的并发会回落直连。'
-      : '并发 ≤ ' + dc + ' 走直连；超出部分每 ' + ic + ' 个并发槽位占用 1 个 IP（任何账号可占任意槽位）。';
+      ? '模拟并发 ' + sim + ' 时理论需要 ' + rawNeed + ' 个 IP，已按「最大 IP 数 ' + max + '」封顶；超出承载的并发回落直连兜底。' + base
+      : '模拟并发 ' + sim + ' 需要 ' + need + ' 个 IP。' + base;
   }
   const ttl = v('proxy_ttl_seconds');
   const ttlHint = $('proxyTtlHint');
@@ -3055,7 +3054,7 @@ function renderProxyPolicy(cfg) {
   const chk = Number(px.check_interval_seconds) || 0;
   const chips = [
     '供应商 <b>' + esc(proxyProviderLabel(px.provider)) + '</b>',
-    '直连 ≤ <b>' + dc + '</b> 并发',
+    '直连兜底 ≤ <b>' + dc + '</b> 并发',
     '每 IP <b>' + ic + '</b> 并发槽位',
     max > 0 ? ('最多 <b>' + max + '</b> IP') : 'IP 数 <b>不限</b>',
     'TTL <b>' + (ttl > 0 ? dur(ttl) : '默认') + '</b>',
@@ -3097,7 +3096,7 @@ async function loadProxy() {
       tag.textContent = enabled ? '运行中' : (px.enabled ? '未生效' : '未启用');
     }
     if ($('proxyDesc')) $('proxyDesc').textContent = enabled
-      ? '低峰直连，在飞并发超过直连容量时自动提取短效 IP；每个 IP 提供 N 个并发槽位（任何账号可占），请求结束归还；IP 在生命周期内始终可用。'
+      ? '有请求即按并发提取短效 IP 并优先走 IP；每个 IP 提供 N 个并发槽位（任何账号可占），请求结束归还；IP 在生命周期内始终可用；无可用 IP 时受限回退直连。'
       : '未启用：全部请求走原生直连。点击右上角「代理设置」开启并填写快代理凭据。';
     const box = $('proxyStats');
     const tb = $('proxyBody');
@@ -3119,12 +3118,12 @@ async function loadProxy() {
       if ($('proxyStatusNote')) $('proxyStatusNote').textContent =
         (ips.length
           ? (ips.length + ' 个活跃 IP · 槽位 ' + usedSlots + '/' + totalSlots + ' · 当前并发 ' + conc + ' · 需要 ' + needed + ' 个')
-          : ('低峰直连中 · 当前并发 ' + conc + (st.last_error ? ' · 最近错误：' + st.last_error : ''))) + balNote;
+          : ('当前无可用 IP（直连兜底）· 当前并发 ' + conc + (st.last_error ? ' · 最近错误：' + st.last_error : ''))) + balNote;
       if (box) {
         const kpis = [
           { k: '活跃 IP', v: st.active_ips || 0, s: '当前需要 ' + needed + ' 个', c: 'c-accent' },
           { k: '槽位占用', v: usedSlots + ' / ' + totalSlots, s: '每 IP ' + (Number(px.ip_capacity_concurrency) || 15) + ' 并发槽位', c: 'c-soft' },
-          { k: '当前并发', v: conc, s: '直连阈值 ' + (Number(px.direct_max_concurrency) || 0), c: 'c-soft' },
+          { k: '当前并发', v: conc, s: '直连兜底上限 ' + (Number(px.direct_max_concurrency) || 0) + ' 并发', c: 'c-soft' },
           { k: '请求 / 失败', v: (st.total_requests || 0) + ' / ' + (st.total_fail || 0), s: '累计获取 ' + (st.total_acquired || 0) + ' · 风控 ' + (st.total_risk_locks || 0), c: (st.total_fail > 0 || st.total_risk_locks > 0) ? 'c-warn' : 'c-ok' },
         ];
         box.innerHTML = kpis.map(x => '<div class="kpi ' + x.c + '"><div class="k">' + esc(x.k) + '</div><div class="v">' + esc(String(x.v)) + '</div><div class="s">' + esc(x.s) + '</div></div>').join('');
@@ -3182,7 +3181,7 @@ async function loadProxy() {
         // 最近不可用（已失效 / 已到期 / 已释放）也列出来并标注状态，可人工释放。
         const recent = (snap.recent || []).filter(ip => ip.state !== 'released' && !ips.some(x => x.addr === ip.addr));
         const html = rows.map(ipRow).concat(recent.map(ipRow)).join('');
-        tb.innerHTML = html || '<tr><td colspan="14"><div class="empty"><div class="big">当前没有代理 IP</div>低峰直连中，并发超过直连容量时会自动提取</div></td></tr>';
+        tb.innerHTML = html || '<tr><td colspan="14"><div class="empty"><div class="big">当前没有代理 IP</div>有请求时会自动提取；无可用 IP 时按直连兜底上限回退直连</div></td></tr>';
       }
     }
     // 生命周期记录：JSONL 解析成表格（最新在上），解析失败的行忽略。

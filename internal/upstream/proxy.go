@@ -41,7 +41,8 @@ type ProxyExit struct {
 // 返回非 nil 出口时必须调用 release（幂等）归还槽位。Record* 只统计，不摘除 IP。
 type ProxyRouter interface {
 	Acquire(uid string) (exit *ProxyExit, release func())
-	// FallbackAllowed 代理池启用时，无可用槽位是否允许回退直连；false 表示必须走代理。
+	// FallbackAllowed 代理池启用时，无可用槽位是否允许回退直连；false 表示必须走代理
+	// （无可用 IP 且不允许直连时，调用方应报 ErrNoProxyExit）。
 	FallbackAllowed() bool
 	RecordSuccess(addr string, tokens int64)
 	// AddTokens 只累加 token 统计（不改请求/成功计数）：Do 已记过成功，调用方
@@ -234,7 +235,8 @@ func (c *Client) fixedProxyClient(raw string) *http.Client {
 // clientFor 返回本次出站 client 与代理租约（nil = 直连）。
 //
 // 优先级：账号级手填出口（Account.Proxy）> 代理池槽位（Acquire，按最少占用选 IP）> 直连。
-// 代理池启用且不允许回退、又没有空闲槽位时返回 (nil, nil)，调用方应报 ErrNoProxyExit。
+// 代理池启用时优先走 IP；只有无可用 IP/槽位且 FallbackAllowed 才回退直连，
+// 不允许回退时返回 (nil, nil)，调用方应报 ErrNoProxyExit。
 func (c *Client) clientFor(session string) (*http.Client, *proxyLease) {
 	uid := c.ResolveAccount(session)
 	if uid != "" {

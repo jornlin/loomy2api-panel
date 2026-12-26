@@ -1347,7 +1347,7 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
             代理设置
           </button>
         </div>
-        <p class="proxy-desc" id="proxyDesc">低峰直连，在飞并发超过直连容量时自动提取短效 IP；每个 IP 提供 N 个并发槽位（任何账号可占），请求结束归还；IP 在生命周期内始终可用。</p>
+        <p class="proxy-desc" id="proxyDesc">有请求即按并发提取短效 IP 并优先走 IP；每个 IP 提供 N 个并发槽位（任何账号可占），请求结束归还；IP 在生命周期内始终可用；无可用 IP 时受限回退直连。</p>
         <div class="proxy-policy" id="proxyPolicy"></div>
         <div class="kpis k4" id="proxyStats"></div>
       </div>
@@ -1635,7 +1635,7 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
     <header>
       <div>
         <h3>代理池设置</h3>
-        <div class="hint">低峰直连，并发超出直连容量才提取 IP；保存后热生效（切换供应商需重启）</div>
+        <div class="hint">有请求即取 IP 并优先走 IP；保存后热生效（切换供应商需重启）</div>
       </div>
       <span class="grow"></span>
       <button type="button" class="iconbtn" id="btnProxySettingsClose" aria-label="关闭设置" title="关闭">
@@ -1684,9 +1684,9 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
         <div class="ps-sec">
           <div class="ps-sec-h"><h4>容量与扩容</h4><span class="hint">只按并发判定，不限制 token/分钟</span></div>
           <div class="grid2">
-            <label class="fld"><span class="lb">直连容量 · 并发上限</span>
+            <label class="fld"><span class="lb">直连兜底并发上限</span>
               <input name="proxy_direct_max_concurrency" type="number" min="0" placeholder="10">
-              <span class="hint">在飞并发 ≤ 该值时全部直连，不消耗 IP</span></label>
+              <span class="hint">无可用 IP/槽位时最多允许该并发数直连（0 = 不直连，超过返回 503）</span></label>
             <label class="fld"><span class="lb">单 IP 并发槽位</span>
               <input name="proxy_ip_capacity_concurrency" type="number" min="1" placeholder="15">
               <span class="hint">每个 IP 的并发槽位数（默认 15，任何账号可占任意槽位）</span></label>
@@ -1699,11 +1699,9 @@ th.sorted[data-dir="desc"]::after { content: " ▼"; font-size: 10px; }
               <span>模拟并发</span>
               <input id="proxySimConc" type="number" min="0" value="40" aria-label="模拟并发数">
               <span class="arrow">→</span>
-              <span>直连 <b id="calcDirect">10</b></span>
+              <span>需要 <b class="res" id="calcIps">3</b> 个 IP</span>
               <span class="arrow">→</span>
-              <span>超出 <b id="calcOver">30</b></span>
-              <span class="arrow">→</span>
-              <span>需要 <b class="res" id="calcIps">2</b> 个 IP</span>
+              <span>直连兜底 ≤ <b id="calcDirect">10</b> 并发</span>
             </div>
             <div class="note" id="proxyCalcNote">—</div>
           </div>

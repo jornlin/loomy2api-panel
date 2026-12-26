@@ -19,16 +19,18 @@ import (
 // Pool 短效代理池管理器（Provider 无关）。
 //
 // 生命周期：
-//   - 按需弹性：并发超过「原生直连容量」的差额才换算成需要的 IP 数（只按并发判定，
-//     token 只作面板展示统计）；请求热路径跨阈值时立即异步扩容，后台每 10s 兜底复查；
-//     需要时一次性向 Provider 取差量 IP；TTL 用满不主动释放，到期后自然淘汰再按需补新；
+//   - 优先走 IP：池启用时只要有在飞请求就按并发换算需要的 IP 数（ceil(并发 / 单 IP 槽位)，
+//     至少 1 个；token 只作面板展示统计），有活跃 IP 且有空闲槽位时请求一定走 IP；
+//     请求热路径立即异步扩容，后台每 10s 兜底复查；需要时一次性向 Provider 取差量 IP；
+//     TTL 用满不主动释放，到期后自然淘汰再按需补新；
 //   - 并发槽位池：每个 IP 有 IPCapacityConcurrency 个并发槽位，任何账号的请求都可占
 //     任意槽位（Acquire 占、Release 归还），不按账号固定绑定；
 //   - 主动验活：每 CheckInterval 调 Provider.CheckAlive（不支持时本地探测 ProbeURL），
 //     供应商确认失效的标记 invalid 不再分给请求（验活接口本身失败跳过本轮）；
 //   - 请求失败/风控只统计（RecordFailure/RecordRisk），**不摘除 IP**：IP 在 TTL 生命周期
 //     内始终可用，只有到期/验活确认失效/人工释放（ReleaseIP）才退出；
-//   - 无空闲槽位时返回 nil，由调用方走直连或报 ErrNoProxyExit。
+//   - 无空闲槽位/无 IP 时返回 nil：调用方按 FallbackAllowed 回退直连（直连并发不超过
+//     DirectMaxConcurrency，避免过多暴露本机出口）或报 ErrNoProxyExit。
 type Pool struct {
 	cfg      Config
 	provider Provider
@@ -214,7 +216,7 @@ func (p *Pool) shouldCheck() bool {
 
 // ---- 流量采样与需求计算 ----
 
-// BeginRequest 记一次请求开始（用于并发统计）。
+// BeginRequest 记一次请求开始（用于并发统计与按需扩容）。
 func (p *Pool) BeginRequest() {
 	if p == nil {
 		return
@@ -223,20 +225,12 @@ func (p *Pool) BeginRequest() {
 	p.inflight++
 	inflight := p.inflight
 	p.loadMu.Unlock()
-	// 请求热路径：并发跨过直连阈值时异步触发扩容，不必等下一轮 10s tick。
-	// ensureCapacity 内部有互斥与额度判断，重复触发无副作用；用轻量节流避免每请求都起 goroutine。
-	if inflight > p.directThreshold() && p.tryEnsure() {
+	// 请求热路径：只要有在飞请求就异步触发扩容（优先走 IP，不等并发超阈值），
+	// 不必等下一轮 10s tick。ensureCapacity 内部有互斥与额度判断，重复触发无副作用；
+	// 用轻量节流避免每请求都起 goroutine。
+	if inflight > 0 && p.tryEnsure() {
 		go p.ensureCapacity()
 	}
-}
-
-// directThreshold 返回触发扩容的并发阈值（读配置副本）。
-func (p *Pool) directThreshold() int {
-	cfg := p.Config()
-	if !cfg.Enabled {
-		return 1 << 30
-	}
-	return cfg.DirectMaxConcurrency
 }
 
 // tryEnsure 对热路径扩容做 1 秒节流，返回是否允许本次触发。
@@ -291,24 +285,24 @@ func (p *Pool) SnapshotLoad() (concurrency int, tokensPerMin int64) {
 	return p.inflight, tok
 }
 
-// neededIPs 计算当前需要的代理 IP 数（扣除原生直连容量）。
+// neededIPs 计算当前需要的代理 IP 数：并发全部由 IP 槽位承载（优先走 IP，
+// 不再扣减直连容量）。有在飞请求时至少需要 1 个 IP；受 MaxIPs 封顶。
 func (p *Pool) neededIPs() int {
 	cfg := p.Config()
 	if !cfg.Enabled {
 		return 0
 	}
 	conc, _ := p.SnapshotLoad()
+	if conc <= 0 {
+		return 0
+	}
 	ipConc := cfg.IPCapacityConcurrency
 	if ipConc <= 0 {
 		ipConc = 15
 	}
-	need := 0
-	if cfg.DirectMaxConcurrency >= 0 && conc > cfg.DirectMaxConcurrency {
-		over := conc - cfg.DirectMaxConcurrency
-		need = (over + ipConc - 1) / ipConc
-	}
-	if need < 0 {
-		need = 0
+	need := (conc + ipConc - 1) / ipConc
+	if need < 1 {
+		need = 1
 	}
 	if cfg.MaxIPs > 0 && need > cfg.MaxIPs {
 		need = cfg.MaxIPs
@@ -572,15 +566,37 @@ func (p *Pool) ProxyURL(ip *ProxyIP) (*url.URL, error) {
 	return url.Parse("http://" + ip.Addr)
 }
 
-// FallbackAllowed 代理池当前生效时，无可用槽位是否允许回退直连（来自配置 fallback_direct）。
-// 代理池未启用（enabled=false）时始终允许直连——否则 enabled=false + fallback_direct=false
-// 会把所有请求误判成 ErrNoProxyExit。
+// FallbackAllowed 代理池当前生效时，无可用槽位是否允许回退直连。
+//   - 未启用（enabled=false）：始终允许直连（否则会把所有请求误判成 ErrNoProxyExit）；
+//   - fallback_direct=false：不允许（宁可 503 也不走本机出口）；
+//   - fallback_direct=true：仅当直连并发未达 direct_max_concurrency 时允许兜底直连
+//     （0 = 不允许直连）。直连并发 = 在飞并发 - 已占用的 IP 槽位，用来限制本地 IP
+//     同时暴露的并发数（避免过多直连流量触发风控）。
 func (p *Pool) FallbackAllowed() bool {
 	cfg := p.Config()
 	if !cfg.Enabled {
 		return true
 	}
-	return cfg.FallbackDirect
+	if !cfg.FallbackDirect {
+		return false
+	}
+	if cfg.DirectMaxConcurrency <= 0 {
+		return false
+	}
+	conc, _ := p.SnapshotLoad()
+	p.mu.Lock()
+	used := 0
+	for _, ip := range p.ips {
+		if ip.State == "active" {
+			used += ip.InFlight
+		}
+	}
+	p.mu.Unlock()
+	direct := conc - used
+	if direct < 0 {
+		direct = 0
+	}
+	return direct < cfg.DirectMaxConcurrency
 }
 
 // Acquire 为一次上游请求占一个并发槽位。

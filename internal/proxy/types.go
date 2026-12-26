@@ -2,10 +2,11 @@
 //
 // 设计目标（独立包，可直接迁移到其它项目）：
 //   - Provider：负责「取 IP / 验活 / 余额」的供应商适配（内置快代理私密代理实现）；
-//   - Pool：按需弹性获取 IP（并发超直连阈值才取、TTL 用满不主动释放、到期后按需补新、
-//     主动验活）、**并发槽位池**（每个 IP 有 ip_capacity_concurrency 个并发槽位，任何
-//     账号的请求都可占任意槽位，请求结束归还）、详细生命周期日志与统计；
-//     无可用槽位时返回 nil，由调用方走直连或报 ErrNoProxyExit。
+//   - Pool：优先走 IP（池启用时只要有在飞请求就按并发取 IP，有活跃 IP 且有空闲槽位
+//     时请求一定走 IP；TTL 用满不主动释放、到期后按需补新、主动验活）、**并发槽位池**
+//     （每个 IP 有 ip_capacity_concurrency 个并发槽位，任何账号的请求都可占任意槽位，
+//     请求结束归还）、详细生命周期日志与统计；无可用槽位时返回 nil，由调用方按
+//     FallbackAllowed 回退直连（受 direct_max_concurrency 限制）或报 ErrNoProxyExit。
 //
 // 生命周期（IP 取到后）：
 //   - active：TTL 内始终可用，**不因请求失败/风控摘除**；
@@ -80,7 +81,8 @@ type Provider interface {
 // Config 代理池运行参数（热改）。
 type Config struct {
 	Enabled bool `json:"enabled"`
-	// DirectMaxConcurrency 原生直连容量：在飞并发低于该值时不取 IP。
+	// DirectMaxConcurrency 直连兜底并发上限：无可用 IP/槽位时，最多允许该并发数的
+	// 请求回退直连（避免过多暴露本地 IP 触发风控）；0 = 不允许直连。有 IP 时始终优先走 IP。
 	DirectMaxConcurrency int `json:"direct_max_concurrency"`
 	// IPCapacityConcurrency 单个代理 IP 的并发槽位数（任何账号可占）。
 	IPCapacityConcurrency int `json:"ip_capacity_concurrency"`
@@ -97,8 +99,8 @@ type Config struct {
 	FallbackDirect bool `json:"fallback_direct"`
 }
 
-// DefaultConfig 经济模式默认：低峰直连（≤10 并发），超阈值才取 IP，
-// 单 IP 15 个并发槽位，最多 8 个 IP，TTL 2h，每 60s 验活。
+// DefaultConfig 默认：有请求即取 IP（优先走 IP），单 IP 15 个并发槽位，最多 8 个 IP，
+// TTL 2h，每 60s 验活；无可用 IP 时最多 10 个并发直连兜底。
 func DefaultConfig() Config {
 	return Config{
 		Enabled:               false,

@@ -78,51 +78,67 @@ func newTestPool(t *testing.T, cfg Config, prov Provider) *Pool {
 	return p
 }
 
-// 低峰（并发与吞吐都在直连容量内）：不取 IP。
-func TestNeededIPsLowLoadZero(t *testing.T) {
+// 优先走 IP：有在飞请求即需要 IP（低峰也取 1 个），无在飞请求才不取。
+func TestNeededIPsPrefersProxy(t *testing.T) {
 	prov := &fakeProvider{}
 	cfg := DefaultConfig()
 	cfg.Enabled = true
 	p := newTestPool(t, cfg, prov)
-	p.BeginRequest()
-	p.BeginRequest()
-	p.EndRequest(500_000)
 	if n := p.neededIPs(); n != 0 {
-		t.Fatalf("低峰不应需要 IP，得到 %d", n)
+		t.Fatalf("无在飞请求不应需要 IP，得到 %d", n)
+	}
+	p.BeginRequest()
+	defer p.EndRequest(500_000)
+	if n := p.neededIPs(); n != 1 {
+		t.Fatalf("有在飞请求应至少需要 1 个 IP，得到 %d", n)
 	}
 }
 
-// 超过直连容量：仅按并发差额计算 IP 数，并受 MaxIPs 上限约束（token 不再参与扩容）。
-func TestNeededIPsAboveDirect(t *testing.T) {
+// 并发全部由 IP 槽位承载：ceil(并发 / 单 IP 槽位)，受 MaxIPs 封顶（token 不参与扩容）。
+func TestNeededIPsCoversConcurrency(t *testing.T) {
 	prov := &fakeProvider{}
 	cfg := DefaultConfig()
 	cfg.Enabled = true
-	cfg.DirectMaxConcurrency = 10
 	cfg.IPCapacityConcurrency = 18
 	cfg.MaxIPs = 8
 	p := newTestPool(t, cfg, prov)
-	// 并发 47：超出 37，37/18 → 3 个 IP
+	// 并发 47：47/18 → 3 个 IP
 	for i := 0; i < 47; i++ {
 		p.BeginRequest()
 	}
 	if n := p.neededIPs(); n != 3 {
 		t.Fatalf("并发 47 应需 3 个 IP，得到 %d", n)
 	}
-	// 并发回落到 20：超出 10，10/18 → 1 个 IP
+	// 并发回落到 20：20/18 → 2 个 IP
 	for i := 0; i < 27; i++ {
 		p.EndRequest(0)
 	}
-	if n := p.neededIPs(); n != 1 {
-		t.Fatalf("并发 20 应需 1 个 IP，得到 %d", n)
+	if n := p.neededIPs(); n != 2 {
+		t.Fatalf("并发 20 应需 2 个 IP，得到 %d", n)
 	}
-	// 仅 token 很高、并发不高时不应扩容
-	for i := 0; i < 20; i++ {
+	// 并发 1：1 个 IP
+	for i := 0; i < 19; i++ {
 		p.EndRequest(0)
 	}
-	p.BeginRequest()
-	p.EndRequest(8_000_000)
+	if n := p.neededIPs(); n != 1 {
+		t.Fatalf("并发 1 应需 1 个 IP，得到 %d", n)
+	}
+	// 并发归零：不需要 IP
+	p.EndRequest(0)
 	if n := p.neededIPs(); n != 0 {
-		t.Fatalf("低并发高 token 不应需要 IP，得到 %d", n)
+		t.Fatalf("并发归零不应需要 IP，得到 %d", n)
+	}
+	// MaxIPs 封顶
+	cfg.MaxIPs = 2
+	p.ApplyConfig(cfg)
+	for i := 0; i < 100; i++ {
+		p.BeginRequest()
+	}
+	if n := p.neededIPs(); n != 2 {
+		t.Fatalf("应受 MaxIPs=2 封顶，得到 %d", n)
+	}
+	for i := 0; i < 100; i++ {
+		p.EndRequest(0)
 	}
 }
 
@@ -317,7 +333,8 @@ func TestLifecycleLog(t *testing.T) {
 	}
 }
 
-// 代理全失效时是否允许回退直连由 fallback_direct 决定；未启用时始终允许回退。
+// 代理全失效时是否允许回退直连：由 fallback_direct 与直连兜底并发上限决定；
+// 未启用时始终允许回退。
 func TestFallbackAllowed(t *testing.T) {
 	p := newTestPool(t, DefaultConfig(), nil)
 	if !p.FallbackAllowed() {
@@ -334,6 +351,36 @@ func TestFallbackAllowed(t *testing.T) {
 		t.Fatalf("无活跃 IP 应返回 nil，得到 %v", ip)
 	} else {
 		release()
+	}
+
+	// fallback_direct=true + 直连兜底上限：直连并发 < 上限才允许
+	cfg.FallbackDirect = true
+	cfg.DirectMaxConcurrency = 2
+	p.ApplyConfig(cfg)
+	if !p.FallbackAllowed() {
+		t.Fatal("直连并发 0 应允许兜底直连")
+	}
+	p.BeginRequest()
+	p.BeginRequest()
+	if p.FallbackAllowed() {
+		t.Fatal("直连并发已达上限 2 不应允许回退")
+	}
+	// 占用一个 IP 槽位后，直连并发 = 2 - 1 = 1 < 2 → 允许
+	p.mu.Lock()
+	p.ips = []*ProxyIP{{Addr: "a:1", State: "active", ExpiresAt: time.Now().Add(time.Hour), Capacity: 2, InFlight: 1}}
+	p.byAddr["a:1"] = p.ips[0]
+	p.mu.Unlock()
+	if !p.FallbackAllowed() {
+		t.Fatal("扣除已占 IP 槽位后直连并发 1 < 2 应允许回退")
+	}
+	p.EndRequest(0)
+	p.EndRequest(0)
+
+	// 直连上限 0 = 不允许直连
+	cfg.DirectMaxConcurrency = 0
+	p.ApplyConfig(cfg)
+	if p.FallbackAllowed() {
+		t.Fatal("直连上限 0 不应允许回退")
 	}
 	// enabled=false 时即使 fallback_direct=false 也应允许直连（修正边界）。
 	cfg.Enabled = false

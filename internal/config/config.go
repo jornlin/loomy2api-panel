@@ -111,7 +111,8 @@ type ProxyPoolConfig struct {
 	// 代理鉴权用户名/密码（私密代理默认用户名密码；也可留空用 IP 白名单）
 	Username string `json:"username"`
 	Password string `json:"password"`
-	// DirectMaxConcurrency 原生直连容量：在飞并发低于该值时不取 IP。
+	// DirectMaxConcurrency 直连兜底并发上限：无可用 IP/槽位时最多允许该并发数直连
+	// （避免过多暴露本地 IP 触发风控）；0 = 不允许直连。有 IP 时始终优先走 IP。
 	DirectMaxConcurrency int `json:"direct_max_concurrency"`
 	// IPCapacityConcurrency 单个代理 IP 的并发槽位数（任何账号的请求都可占任意槽位）。
 	IPCapacityConcurrency int `json:"ip_capacity_concurrency"`
@@ -127,8 +128,8 @@ type ProxyPoolConfig struct {
 	FallbackDirect bool `json:"fallback_direct"`
 }
 
-// DefaultProxyPool 经济模式默认：低峰直连（≤10 并发），超阈值才取 IP，
-// 单 IP 15 个并发槽位，最多 8 个 IP，TTL 2h，每 60s 验活。
+// DefaultProxyPool 默认：有请求即取 IP（优先走 IP），单 IP 15 个并发槽位，最多 8 个 IP，
+// TTL 2h，每 60s 验活；无可用 IP 时最多 10 个并发直连兜底。
 func DefaultProxyPool() ProxyPoolConfig {
 	return ProxyPoolConfig{
 		Provider:              "kuaidaili",
@@ -171,7 +172,7 @@ type Config struct {
 	// 让请求形状与原生流量可区分（见 docs/LOOMY-RISK-ANALYSIS.md §3.3）。显式 true 回退。
 	LegacyHeaders bool   `json:"legacy_headers"`
 	Proxy         string `json:"proxy"`
-	// ProxyPool 短效代理池（按需弹性：低峰直连，并发超阈值才取 IP）。
+	// ProxyPool 短效代理池（优先走 IP：有请求即按并发取 IP，无可用 IP 时才受限回退直连）。
 	// JSON 键用 proxy_pool 而不是 proxy：旧配置里 proxy 是字符串（全局出口代理），
 	// 键名冲突会让反序列化失败；两套配置并存、互不干扰。
 	ProxyPool ProxyPoolConfig `json:"proxy_pool"`

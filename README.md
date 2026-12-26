@@ -92,7 +92,7 @@ Loomy2API 是一个自托管的 **反向代理网关**，把讯飞 Loomy（`loom
 | 🆓 **模型限免识别** | 上游没有结构化倍率字段，倍率与「限时免费」都写在展示名里 → 网关解析出限免标记，面板出「限免」标签与排序 |
 | 🖼️ **图像模型分道** | `type=image` 的模型只能走 `/v1/images/generations`，网关在对话端点直接 400 指路，不让请求白烧上游、连带把账号打进 404 短冷却 |
 | 🔄 **多账号池** | 余额加权 + 成本分层 + 加权随机选号，Top-5 短名单 + 防惊群；每日赠送额度优先花，长期积分垫后 |
-| 🧭 **短效代理池** | IP 并发槽位池（每 IP 15 个并发槽位，任何账号可占任意槽位，请求结束归还；快代理私密代理，按需弹性：低峰直连、并发超阈值才取 IP）；IP 在 TTL 生命周期内始终可用（失败/风控只统计不摘除，仅到期/验活确认失效退出，人工释放只限确实不可用的 IP）；面板标注每个 IP 状态（可用/待自测/自测失败/已失效/已到期）与自测（验活）结果，支持立即自测；账号级 `Account.Proxy` 与全局 `proxy` 兜底，详见 [docs/PROXY-POOL.md](docs/PROXY-POOL.md) |
+| 🧭 **短效代理池** | IP 并发槽位池（每 IP 15 个并发槽位，任何账号可占任意槽位，请求结束归还；快代理私密代理，优先走 IP：有请求即按并发取 IP，有 IP 有空位一定走 IP）；IP 在 TTL 生命周期内始终可用（失败/风控只统计不摘除，仅到期/验活确认失效退出，人工释放只限确实不可用的 IP）；无可用 IP 时按直连兜底上限（`direct_max_concurrency`）受限回退直连，避免过多暴露本地 IP；面板标注每个 IP 状态（可用/待自测/自测失败/已失效/已到期）与自测（验活）结果，支持立即自测；账号级 `Account.Proxy` 与全局 `proxy` 兜底，详见 [docs/PROXY-POOL.md](docs/PROXY-POOL.md) |
 | 🛡️ **熔断与冷却** | 429 软冷却指数退避、429「模型服务当前繁忙」按「账号×模型」级**递增退避阶梯**（15s→30s→1m→3m→5m→10m→15m→30m→1h→3h→6h→12h，成功清零，到期半开探测；不罚整号）、404 短冷却、额度耗尽硬冷却到次日 00:00、连败熔断（上游 5xx 为全局故障不罚号，计入降速闸）、单号在途租约 |
 | 🧲 **会话粘性** | 同一会话尽量绑定同一账号，TTL 滚动续期，失败自动解绑 |
 | ⚡ **双协议** | OpenAI `chat_completions` + `responses`，Anthropic `messages`（流式、工具调用、**图片输入**） |
@@ -251,19 +251,19 @@ curl http://127.0.0.1:17890/v1/responses \
 | `legacy_headers` | `false` | 是否对全部请求发 1.x 遗留头（`token` 双写 + `loomy-version`）。默认 false：对齐 2.0.x 原生（只发 Authorization Bearer；0.9 端点 `points/*`/`onboarding/*`/`/models` 仍单独补 `token` 头，上游只认它）；true 回退旧行为 |
 | `x_loomy_client` | `loomy-desktop/2.0.2` | 对齐当前 Loomy 桌面客户端版本；空 = 不发。不要填本机 `~/.loomy` 的真实 device-id |
 | `proxy` | `""` | 全局出口代理（旧字段，保留键兼容）；账号级 `proxy` 可单独覆盖 |
-| `proxy_pool` | 见下 | 短效代理池（按需弹性）：低峰直连、并发超阈值才取快代理私密代理 IP；IP 并发槽位池（任何账号可占任意槽位），生命周期内始终可用。详见 [docs/PROXY-POOL.md](docs/PROXY-POOL.md) |
+| `proxy_pool` | 见下 | 短效代理池（优先走 IP）：有请求即按并发取快代理私密代理 IP，有 IP 有空位一定走 IP；IP 并发槽位池（任何账号可占任意槽位），生命周期内始终可用；无可用 IP 时受限回退直连。详见 [docs/PROXY-POOL.md](docs/PROXY-POOL.md) |
 | `proxy_pool.enabled` | `false` | 代理池开关；关闭时全部请求走原生直连 |
 | `proxy_pool.provider` | `kuaidaili` | 供应商：`kuaidaili`（快代理私密代理）\| `none`；**改动需重启** |
 | `proxy_pool.secret_id` / `secret_key` | `""` | 快代理 API 凭据（控制台 → API 安全）；面板回显脱敏 |
 | `proxy_pool.order_id` | `""` | 快代理旧版 orderid 接口才需要；新版凭据接口留空 |
 | `proxy_pool.username` / `password` | `""` | 代理鉴权用户名/密码；留空自动从快代理获取 |
-| `proxy_pool.direct_max_concurrency` | `10` | 原生直连容量：在飞并发 ≤ 该值时全部直连、不取 IP |
+| `proxy_pool.direct_max_concurrency` | `10` | 直连兜底并发上限：无可用 IP/槽位时最多允许该并发数直连（`0` = 不直连，超过返回 503）；有 IP 时始终优先走 IP |
 | `proxy_pool.ip_capacity_concurrency` | `15` | 单个代理 IP 的并发槽位数（任何账号的请求都可占任意槽位） |
 | `proxy_pool.max_ips` | `8` | 同时在线的最大 IP 数（0 = 不限） |
 | `proxy_pool.ttl_seconds` | `7200` | 单个 IP 预期寿命（未拿到真实到期时间的兜底）；到期淘汰后按需补新。生命周期内不因失败/风控摘除 |
 | `proxy_pool.check_interval_seconds` | `60` | 主动验活间隔（0 = 关闭） |
 | `proxy_pool.probe_url` | `""` | 本地验活探测地址（供应商无验活接口时兜底）；空 = 不探测 |
-| `proxy_pool.fallback_direct` | `true` | 无空闲槽位（或代理未启用）时是否回退原生直连；`false` = 返回 503 |
+| `proxy_pool.fallback_direct` | `true` | 无可用 IP/槽位（或代理未启用）时是否回退原生直连（受 `direct_max_concurrency` 限制）；`false` = 返回 503 |
 
 代理池的每个字段也可用环境变量覆盖：`LOOMY_PROXY_POOL_ENABLED` / `_PROVIDER` /
 `_SECRET_ID` / `_SECRET_KEY` / `_USERNAME` / `_PASSWORD` / `_MAX_IPS` / `_DIRECT_MAX` /
