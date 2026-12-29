@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -339,8 +340,19 @@ func refreshQuotas(p *pool.Pool, up *upstream.Client) {
 			a.SetQuota(q)
 			after := a.AvailablePoints()
 			// Quota 内部已调幂等 first-login + 2.0 daily-check-in：跨日自动刷新每日积分。
+			// 但 daily-check-in 被拒（403 FREE_REWARD_REJECTED 等）时不能谎报「已签到」：
+			// DailyClaimError 非空说明今天没领到，记进 last_error 并在日志里如实写失败。
+			if q.DailyClaimError != "" {
+				a.SetLastError("签到失败: " + q.DailyClaimError)
+			} else if strings.HasPrefix(a.LastError(), "签到失败: ") {
+				a.SetLastError("")
+			}
 			if q.CycleDate != "" && prevCycle != "" && q.CycleDate != prevCycle {
-				log.Printf("账号 %s 进入新每日周期 %s（每日 %d，已自动签到刷新）", a.Name, q.CycleDate, derefI64(q.DailyQuota))
+				if q.DailyClaimError != "" {
+					log.Printf("账号 %s 进入新每日周期 %s（每日 %d，自动签到失败：%s）", a.Name, q.CycleDate, derefI64(q.DailyQuota), q.DailyClaimError)
+				} else {
+					log.Printf("账号 %s 进入新每日周期 %s（每日 %d，已自动签到刷新）", a.Name, q.CycleDate, derefI64(q.DailyQuota))
+				}
 			}
 			// 余额从耗尽恢复 → 自动解冻硬冷却。
 			if before != nil && after != nil && *before <= 0 && *after > 0 {

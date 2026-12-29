@@ -570,6 +570,48 @@ func TestCheckinAccountUpstreamError(t *testing.T) {
 	}
 }
 
+// TestCheckinAccountClaimRejected 2.0 daily-check-in 403 FREE_REWARD_REJECTED 不能
+// 当成签到成功：端点回 502，last_error 记原因；额度仍按 2.0 权威口径写回（daily=0）。
+func TestCheckinAccountClaimRejected(t *testing.T) {
+	ws := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/points/daily-check-in") {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"success":false,"code":"FREE_REWARD_REJECTED","error":"当前账号暂不满足领取条件"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"success":true,"data":{"permanent":20000,"daily":0,
+			"dailyCheckIn":{"status":"available","amount":2000,"businessDate":"2026-12-29","resetsAt":"2026-12-29T16:00:00.000Z"}}}`)
+	}))
+	defer ws.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "first-login") {
+			_, _ = io.WriteString(w, `{"code":"000000","data":{"alreadyProcessed":false,
+				"currentBalance":10000,"permanentBalance":5000,"dailyBalance":5000,
+				"dailyQuota":5000,"dailyConsumed":0,"dailyCycleDate":"2026-12-29"}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"code":"000000","data":{}}`)
+	}))
+	defer srv.Close()
+
+	pl, p := newTestPanelUpstream(t, srv.URL)
+	pl.upstream.WorkspaceBase = ws.URL
+	req := httptest.NewRequest(http.MethodPost, "/panel/api/accounts/acc1/checkin", nil)
+	w := httptest.NewRecorder()
+	pl.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadGateway {
+		t.Errorf("状态码 %d，期望 502", w.Code)
+	}
+	if got := p.Get("acc1").LastError(); !strings.Contains(got, "FREE_REWARD_REJECTED") {
+		t.Errorf("last_error 应含 FREE_REWARD_REJECTED，实际 %q", got)
+	}
+	// 2.0 权威口径仍写回：daily=0，不能退回 0.9 的假 5000。
+	if acc := p.Get("acc1"); acc.DailyBalance == nil || *acc.DailyBalance != 0 {
+		t.Errorf("daily 应为 0（2.0 权威），实际 %v", acc.DailyBalance)
+	}
+}
+
 // TestCheckinSuccessClearsLastError 上一次签到失败留下的错误描述，应在下一次
 // 签到成功后自动消失（面板「状态」列下面的那行红字不该是永久贴纸）。
 func TestCheckinSuccessClearsLastError(t *testing.T) {

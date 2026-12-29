@@ -597,8 +597,18 @@ func (p *Panel) doCheckinCtx(ctx context.Context, acc *pool.Account) (*upstream.
 		acc.SetLastError("签到失败: " + err.Error())
 		return nil, err
 	}
-	acc.SetLastError("") // 这次签到成功了，之前那条失败描述已过期
 	acc.SetQuota(res.Quota)
+	// 2.0 daily-check-in 被拒（如 403 FREE_REWARD_REJECTED）：额度仍按 2.0 的
+	// 权威读数写回（daily=0，不能退回 0.9 的假 5000），但这次签到是失败的，
+	// 不能当成「本周期已领过」。
+	if res.DailyClaimError != "" {
+		msg := "签到失败: " + res.DailyClaimError
+		acc.SetLastError(msg)
+		p.Logf("账号 %s %s（每日 %d/%d，长期 %d，可用 %d）", acc.Name, msg,
+			res.DailyQuota-res.DailyConsumed, res.DailyQuota, res.PermanentBalance, res.CurrentBalance)
+		return res, fmt.Errorf("%s", msg)
+	}
+	acc.SetLastError("") // 这次签到成功了，之前那条失败描述已过期
 	verb := "已领取新额度"
 	if res.Workspace && !res.DailyGranted {
 		verb = "本周期已领过"

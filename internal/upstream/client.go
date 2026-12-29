@@ -441,6 +441,10 @@ type Quota struct {
 	// （daily=2.0 daily、balance=permanent、available=permanent+daily）。
 	// false = 2.0 侧不可用，回退 0.9 读数。
 	Workspace bool
+	// DailyClaimError 本次 Quota 顺手领取 2.0 每日积分时上游返回的错误
+	// （例如 403 FREE_REWARD_REJECTED）。非空 = 今天没领到，不是「已领过」。
+	// 此时 daily 仍是 2.0 的权威读数（0），不能退回 0.9 的假 5000。
+	DailyClaimError string
 }
 
 // available 取可用总额；上游没给 availableBalance 时按 balance+daily 估。
@@ -654,7 +658,11 @@ func (c *Client) Quota(ctx context.Context, session string) (*Quota, error) {
 	//      q.Balance 用 permanent（两边同值，取 2.0 更权威）
 	//
 	// 2.0 失败不致命：回退 0.9 读数，但会在 DailySource 上标明，供上层降级判断。
-	if ws, _, werr := c.ensureWorkspaceDaily(ctx, session); werr == nil && ws != nil {
+	//
+	// 注意：只要 points-summary 读到了（ws != nil）就采用它的权威口径——即使
+	// daily-check-in 被拒（403 FREE_REWARD_REJECTED），daily=0 仍是真值，不能
+	// 退回 0.9 的假 5000。但领取失败必须记进 DailyClaimError，不能当成功。
+	if ws, _, werr := c.ensureWorkspaceDaily(ctx, session); ws != nil {
 		if ws.CheckIn.BusinessDate != "" {
 			q.CycleDate = ws.CheckIn.BusinessDate
 		}
@@ -667,6 +675,9 @@ func (c *Client) Quota(ctx context.Context, session string) (*Quota, error) {
 		avail := ws.Permanent + ws.Daily
 		q.Available = &avail
 		q.Workspace = true
+		if werr != nil {
+			q.DailyClaimError = werr.Error()
+		}
 	}
 	q.RefreshedAt = time.Now().Unix()
 	return q, nil
@@ -676,6 +687,11 @@ func (c *Client) Quota(ctx context.Context, session string) (*Quota, error) {
 //
 // 这是「每日积分真的到账」的唯一正确方式：0.9 的 first-login 只刷新 0.9 侧
 // 视图，不会让 2.0 的 daily 从 0 变 5000。幂等：已 claimed 不会再给分。
+//
+// 返回值：ws 是 points-summary 的权威读数（读不到为 nil）；claimed 表示本次
+// 真正把 available 领成了 claimed；err 非空表示**领取失败**（如 403
+// FREE_REWARD_REJECTED）——调用方必须把它当失败处理，不能当成「已领过」。
+// 读 summary 失败时 ws 为 nil、err 非空（走 0.9 降级）。
 func (c *Client) ensureWorkspaceDaily(ctx context.Context, session string) (*WorkspacePoints, bool, error) {
 	if strings.TrimSpace(c.WorkspaceBase) == "" {
 		return nil, false, fmt.Errorf("workspace base 未配置")
@@ -687,7 +703,9 @@ func (c *Client) ensureWorkspaceDaily(ctx context.Context, session string) (*Wor
 	claimed := false
 	if ws.CheckIn.Status == "available" && ws.CheckIn.BusinessDate != "" {
 		if _, derr := c.DailyCheckIn(ctx, session, ws.CheckIn.BusinessDate); derr != nil {
-			return ws, false, nil // 领取失败：回传给上层，额度仍按当前 daily
+			// 领取被拒（403 FREE_REWARD_REJECTED 等）：把错误原样回传，上层
+			// 据此记录「签到失败」，不能当成「本周期已领过」。
+			return ws, false, derr
 		}
 		claimed = true
 		// 领取成功后重读，拿到真正的 daily（≈5000）
@@ -827,6 +845,7 @@ func (c *Client) FirstLoginWith(ctx context.Context, session, inviteCode, device
 type CheckinResult struct {
 	AlreadyProcessed bool         // 本周期已领过（重复调用不会重复给分）
 	DailyGranted     bool         // 本次调用真正替号领到了 2.0 当日每日积分（status available→claimed）
+	DailyClaimError  string       // 2.0 daily-check-in 领取失败的原因（如 403 FREE_REWARD_REJECTED）；非空 = 今天没领到
 	Workspace        bool         // 额度已用 2.0 points-summary 权威口径覆盖（daily/permanent/current）
 	CurrentBalance   int64        // 当前可用总额
 	PermanentBalance int64        // 普通长期积分
@@ -884,9 +903,14 @@ func (c *Client) checkin(ctx context.Context, session, inviteCode, deviceID stri
 	}
 	// 2.0 每日积分才是权威：0.9 的 first-login 不会让 2.0 的 daily 从 0 变 5000。
 	// 这里顺手调 2.0 points-summary + daily-check-in（幂等），把结果覆盖进来。
-	if ws, claimed, werr := c.ensureWorkspaceDaily(ctx, session); werr == nil && ws != nil {
+	// 只要 summary 读到了（ws != nil）就采用 2.0 口径；领取失败（403）记进
+	// DailyClaimError，不能当成「本周期已领过」。
+	if ws, claimed, werr := c.ensureWorkspaceDaily(ctx, session); ws != nil {
 		res.Workspace = true
 		res.DailyGranted = claimed
+		if werr != nil {
+			res.DailyClaimError = werr.Error()
+		}
 		if ws.CheckIn.BusinessDate != "" {
 			res.CycleDate = ws.CheckIn.BusinessDate
 		}
@@ -909,6 +933,7 @@ func (c *Client) checkin(ctx context.Context, session, inviteCode, deviceID stri
 		res.Quota.DailyUsed = &res.DailyConsumed
 		res.Quota.CycleDate = res.CycleDate
 		res.Quota.Workspace = true
+		res.Quota.DailyClaimError = res.DailyClaimError
 	}
 	return res, nil
 }
@@ -1225,12 +1250,16 @@ func (c *Client) DailyCheckIn(ctx context.Context, session, businessDate string)
 		return nil, err
 	}
 	if resp.StatusCode != 200 {
+		// 业务拒绝（403 FREE_REWARD_REJECTED 等）的错误码/文案在响应体里，
+		// 带上才能让上层区分「被拒」与「网络/HTTP 异常」。
 		c.recordExit(lease.Addr(), resp.StatusCode, nil)
-		return nil, fmt.Errorf("/points/daily-check-in HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("/points/daily-check-in HTTP %d%s", resp.StatusCode, wsErrorSuffix(raw))
 	}
 	var env struct {
 		Success bool           `json:"success"`
 		Data    map[string]any `json:"data"`
+		Code    string         `json:"code"`
+		Error   string         `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
 		c.recordExit(lease.Addr(), resp.StatusCode, nil)
@@ -1238,7 +1267,7 @@ func (c *Client) DailyCheckIn(ctx context.Context, session, businessDate string)
 	}
 	if !env.Success {
 		c.recordExit(lease.Addr(), resp.StatusCode, nil)
-		return nil, fmt.Errorf("/points/daily-check-in 业务失败")
+		return nil, fmt.Errorf("/points/daily-check-in 业务失败%s", wsErrorSuffix(raw))
 	}
 	c.recordExit(lease.Addr(), resp.StatusCode, nil)
 	ci, _ := env.Data["dailyCheckIn"].(map[string]any)
@@ -1249,4 +1278,27 @@ func (c *Client) DailyCheckIn(ctx context.Context, session, businessDate string)
 		ResetsAt:     str(ci["resetsAt"]),
 	}
 	return out, nil
+}
+
+// wsErrorSuffix 从 workspace 错误响应里提取 "（CODE: 文案）" 后缀，便于把
+// 403 FREE_REWARD_REJECTED 这类业务拒绝写进错误信息；解析不到就返回空串。
+func wsErrorSuffix(raw []byte) string {
+	var env struct {
+		Code  string `json:"code"`
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(raw, &env) != nil {
+		return ""
+	}
+	code := strings.TrimSpace(env.Code)
+	msg := strings.TrimSpace(env.Error)
+	switch {
+	case code != "" && msg != "":
+		return fmt.Sprintf("（%s: %s）", code, msg)
+	case code != "":
+		return fmt.Sprintf("（%s）", code)
+	case msg != "":
+		return fmt.Sprintf("（%s）", msg)
+	}
+	return ""
 }
